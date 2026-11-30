@@ -20,6 +20,10 @@
 #include "PWGUD/Core/UPCHelpers.h"
 #include "PWGUD/DataModel/UDTables.h"
 
+#include "Common/DataModel/PIDResponseTOF.h"
+#include "Common/DataModel/PIDResponseTPC.h"
+#include "Common/DataModel/TrackSelectionTables.h"
+
 #include <CCDB/BasicCCDBManager.h>
 #include <CCDB/CcdbApi.h>
 #include <CommonConstants/LHCConstants.h>
@@ -45,6 +49,7 @@
 #include <TH1.h>
 #include <TMath.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <map>
@@ -103,7 +108,7 @@ struct UpcCandProducerSemiFwd {
 
   void init(InitContext&)
   {
-    fUpcCuts = (UPCCutparHolder)fUpcCutsConf;
+    fUpcCuts = UPCCutparHolder(fUpcCutsConf);
     if (fUpcCuts.getUseFwdCuts()) {
       fCCDB->setURL("http://alice-ccdb.cern.ch");
       fCCDB->setCaching(true);
@@ -648,7 +653,7 @@ struct UpcCandProducerSemiFwd {
   {
     fDoMC = false;
     createCandidates(fwdTracks, ambFwdTracks, barrelTracks, ambBarrelTracks, bcs, collisions, fv0s, zdcs,
-                     (o2::aod::McFwdTrackLabels*)nullptr, (o2::aod::McTrackLabels*)nullptr);
+                     nullptr, nullptr);
   }
 
   void processSemiFwdMC(ForwardTracks const& fwdTracks,

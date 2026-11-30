@@ -39,6 +39,7 @@
 
 #include <sys/types.h>
 
+#include <concepts>
 #include <string>
 #include <vector>
 
@@ -148,7 +149,7 @@ struct qVectorsCorrection {
   }
 
   template <typename TrackType>
-  bool SelTrack(const TrackType track)
+  bool SelTrack(const TrackType& track)
   {
     if (track.pt() < 0.15)
       return false;

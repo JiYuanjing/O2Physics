@@ -733,7 +733,7 @@ struct FemtoDreamProducerTaskReso {
   }
 
   /// Function to retrieve the nominal magnetic field in kG (0.1T) and convert it directly to T
-  void initCcdbMagTrig(aod::BCsWithTimestamps::iterator bc)
+  void initCcdbMagTrig(const aod::BCsWithTimestamps::iterator& bc)
   {
     // TODO done only once (and not per run). Will be replaced by CCDBConfigurable
     // get magnetic field for run
@@ -781,9 +781,9 @@ struct FemtoDreamProducerTaskReso {
     if constexpr (isTrackOrV0) {
       if constexpr (hasItsPid) {
         outputDebugParts(particle.sign(),
-                         (uint8_t)particle.tpcNClsFound(),
+                         static_cast<uint8_t>(particle.tpcNClsFound()),
                          particle.tpcNClsFindable(),
-                         (uint8_t)particle.tpcNClsCrossedRows(),
+                         static_cast<uint8_t>(particle.tpcNClsCrossedRows()),
                          particle.tpcNClsShared(),
                          particle.tpcInnerParam(),
                          particle.itsNCls(),
@@ -817,9 +817,9 @@ struct FemtoDreamProducerTaskReso {
                          -999., -999., -999., -999., -999., -999., -999.);
       } else {
         outputDebugParts(particle.sign(),
-                         (uint8_t)particle.tpcNClsFound(),
+                         static_cast<uint8_t>(particle.tpcNClsFound()),
                          particle.tpcNClsFindable(),
-                         (uint8_t)particle.tpcNClsCrossedRows(),
+                         static_cast<uint8_t>(particle.tpcNClsCrossedRows()),
                          particle.tpcNClsShared(),
                          particle.tpcInnerParam(),
                          particle.itsNCls(),
@@ -925,10 +925,10 @@ struct FemtoDreamProducerTaskReso {
           // list of mothers is not empty
         } else if (particleMC.getProcess() == ProcessDirectMother && particleMC.getGenStatusCode() == GenStatusTransport && !motherparticlesMC.empty()) {
           // get direct mother
-          auto motherparticleMC = motherparticlesMC.front();
+          const auto& motherparticleMC = motherparticlesMC.front();
           pdgCodeMother = motherparticleMC.pdgCode();
           trackRegistry.fill(HIST("AnalysisQA/Mother"), pdgCodeMother);
-          particleOrigin = checkDaughterType(fdparttype, motherparticleMC.pdgCode());
+          particleOrigin = checkDaughterType(fdparttype, motherparticleMC.pdgCode(), pdgCode);
           // check if particle is material
           // particle is from inelastic hadronic interaction -> getProcess() == 23
           // particle is generated during transport -> getGenStatusCode() == -1

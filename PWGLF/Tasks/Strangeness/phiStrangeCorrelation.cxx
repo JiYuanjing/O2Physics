@@ -45,6 +45,7 @@
 #include <TPDGCode.h>
 
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 
 #include <algorithm>
 #include <array>
@@ -52,8 +53,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
+#include <functional>
 #include <iterator>
-#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -75,68 +77,109 @@ enum AnalysisMode {
 
 enum AssociatedParticleType {
   kK0S = 0,
+  kLambda,
+  kAntiLambda,
   kXi,
+  kOmega,
   kPion,
   kAssocPartSize
 };
 
-using EffMapPtr = std::variant<std::shared_ptr<TH2>, std::shared_ptr<TH3>>;
+enum PhiMassRegion {
+  kSignalRegion = 0,
+  kSidebandRegion,
+  kPhiMassRegions
+};
+
+template <AssociatedParticleType PartType>
+constexpr int getPdgCode()
+{
+  if constexpr (PartType == kK0S) {
+    return PDG_t::kK0Short;
+  } else if constexpr (PartType == kLambda) {
+    return PDG_t::kLambda0;
+  } else if constexpr (PartType == kAntiLambda) {
+    return PDG_t::kLambda0Bar;
+  } else if constexpr (PartType == kXi) {
+    return PDG_t::kXiMinus;
+  } else if constexpr (PartType == kOmega) {
+    return PDG_t::kOmegaMinus;
+  } else if constexpr (PartType == kPion) {
+    return PDG_t::kPiPlus;
+  } else {
+    static_assert(PartType == kK0S || PartType == kLambda || PartType == kAntiLambda ||
+                    PartType == kXi || PartType == kOmega || PartType == kPion,
+                  "Unsupported particle type in getPdgCode");
+    return 0;
+  }
+}
+
+// Non-owning: CCDB owns its objects. With caching on (the default) the manager keeps each map and deletes it when a
+// newer one replaces it, so wrapping the pointer in a smart pointer deletes the map while the cache still serves it
+using EffMapPtr = std::variant<const TH2*, const TH3*>;
 
 struct BoundEfficiencyMap {
   using CoordsTuple = std::tuple<float, float, float>;
 
-  const EffMapPtr& effMap;
+  const EffMapPtr* effMap;
   CoordsTuple coords;
 
-  BoundEfficiencyMap(const EffMapPtr& effMap, float x, float y, float z) : effMap(effMap), coords(x, y, z) {}
-  BoundEfficiencyMap(const EffMapPtr& effMap, const CoordsTuple& coords) : effMap(effMap), coords(coords) {}
+  BoundEfficiencyMap(const EffMapPtr& effMap, float x, float y, float z) : effMap(&effMap), coords(x, y, z) {}
+  BoundEfficiencyMap(const EffMapPtr& effMap, const CoordsTuple& coords) : effMap(&effMap), coords(coords) {}
 
-  std::pair<float, float> getBinEfficiencyAndError() const
-  {
-    return std::visit(
-      [this](auto&& mapPtr) -> std::pair<float, float> {
-        if (!mapPtr)
-          return {1.0f, 0.0f};
-
-        const auto& [x, y, z] = coords;
-
-        // Extract the actual histogram type (TH2 or TH3) held by the smart pointer
-        using HistoType = typename std::decay_t<decltype(mapPtr)>::element_type;
-
-        // Compile-time branching: generates the exact correct function call
-        if constexpr (std::is_same_v<HistoType, TH2>) {
-          int bin = mapPtr->FindFixBin(y, z); // 2D case only
-          return {mapPtr->GetBinContent(bin), mapPtr->GetBinError(bin)};
-        } else {
-          int bin = mapPtr->FindFixBin(x, y, z); // Full 3D case
-          return {mapPtr->GetBinContent(bin), mapPtr->GetBinError(bin)};
-        }
-      },
-      effMap);
-  }
-
-  float interpolateEfficiency() const
+  [[nodiscard]] float getBinEfficiency() const
   {
     return std::visit(
       [this](auto&& mapPtr) -> float {
-        if (!mapPtr)
+        if (!mapPtr) {
           return 1.0f;
+        }
 
         const auto& [x, y, z] = coords;
 
-        using HistoType = typename std::decay_t<decltype(mapPtr)>::element_type;
+        // Compile-time branching on the alternative held (TH2 or TH3): generates the exact correct function call
+        if constexpr (std::is_same_v<std::decay_t<decltype(mapPtr)>, const TH2*>) {
+          return mapPtr->GetBinContent(mapPtr->FindFixBin(y, z)); // 2D case only
+        } else {
+          return mapPtr->GetBinContent(mapPtr->FindFixBin(x, y, z)); // Full 3D case
+        }
+      },
+      *effMap);
+  }
 
-        if constexpr (std::is_same_v<HistoType, TH2>) {
+  [[nodiscard]] float interpolateEfficiency() const
+  {
+    return std::visit(
+      [this](auto&& mapPtr) -> float {
+        if (!mapPtr) {
+          return 1.0f;
+        }
+
+        const auto& [x, y, z] = coords;
+
+        if constexpr (std::is_same_v<std::decay_t<decltype(mapPtr)>, const TH2*>) {
           return mapPtr->Interpolate(y, z); // Native 2D interpolation
         } else {
           return mapPtr->Interpolate(x, y, z); // Native 3D interpolation
         }
       },
-      effMap);
+      *effMap);
   }
 };
 
-struct PhiStrangenessCorrelation {
+template <AssociatedParticleType PartType, typename TCands>
+struct AssocInput {
+  static constexpr AssociatedParticleType Type = PartType;
+  TCands const* candidates;
+};
+
+template <AssociatedParticleType PartType, typename TCands>
+constexpr auto makeAssocInput(TCands const& cands)
+{
+  return AssocInput<PartType, TCands>{&cands};
+}
+
+struct PhiStrangeCorrelation {
   HistogramRegistry histos{"phiStrangenessCorrelation", {}, OutputObjHandlingPolicy::AnalysisObject, true, true};
 
   // Configurable for selection type
@@ -146,29 +189,46 @@ struct PhiStrangenessCorrelation {
   Configurable<int> analysisMode{"analysisMode", kDeltaYvsDeltaPhi, "Analysis mode: 0 - old method with online normalization, 1 - new method with offline normlization, 2 - deltay vs deltaphi"};
 
   // Configurable for event selection
-  Configurable<float> cutZVertex{"cutZVertex", 10.0f, "Accepted z-vertex range (cm)"}; // TO BE REMOVED
+  Configurable<float> cutZVertex{"cutZVertex", 10.0f, "Accepted z-vertex range (cm)"};
 
   // Configurable on multiplicity bins
   Configurable<std::vector<double>> binsMult{"binsMult", {0.0, 1.0, 5.0, 10.0, 15.0, 20.0, 30.0, 40.0, 50.0, 70.0, 100.0}, "Multiplicity bin limits"};
 
   // Configurables on phi mass selection
   struct : ConfigurableGroup {
-    Configurable<std::pair<float, float>> rangeMPhiSignal{"rangeMPhiSignal", {1.0095f, 1.029f}, "Phi mass range for signal extraction"};
-    Configurable<std::pair<float, float>> rangeMPhiSideband{"rangeMPhiSideband", {1.1f, 1.2f}, "Phi mass range for sideband extraction"};
+    Configurable<std::pair<float, float>> rangeMPhiSignal{"rangeMPhiSignal", {1.0f, 1.05f}, "Phi mass range for signal extraction"};
+    Configurable<std::pair<float, float>> rangeMPhiSideband{"rangeMPhiSideband", {1.06f, 1.08f}, "Phi mass range for sideband extraction"};
   } phiConfigs;
 
   // Configurables for K0s selection
   struct : ConfigurableGroup {
     Configurable<bool> selectK0sInSigRegion{"selectK0sInSigRegion", true, "Select K0s candidates in signal region"};
-    Configurable<std::pair<float, float>> rangeMK0sSignal{"rangeMK0sSignal", {0.47f, 0.53f}, "K0S mass range for signal extraction"};
+    Configurable<std::pair<float, float>> rangeMK0sSignal{"rangeMK0sSignal", {0.475f, 0.515f}, "K0S mass range for signal extraction"};
   } k0sConfigs;
+
+  // Configurables for Lambda selection
+  struct : ConfigurableGroup {
+    Configurable<bool> selectLambdaInSigRegion{"selectLambdaInSigRegion", true, "Select Lambda candidates in signal region"};
+    Configurable<std::pair<float, float>> rangeMLambdaSignal{"rangeMLambdaSignal", {1.105f, 1.128f}, "Lambda mass range for signal extraction"};
+  } lambdaConfigs;
+
+  // Configurables for Xi selection
+  struct : ConfigurableGroup {
+    Configurable<bool> selectXiInSigRegion{"selectXiInSigRegion", true, "Select Xi candidates in signal region"};
+    Configurable<std::pair<float, float>> rangeMXiSignal{"rangeMXiSignal", {1.305f, 1.335f}, "Xi mass range for signal extraction"};
+  } xiConfigs;
+
+  // Configurables for Omega selection
+  struct : ConfigurableGroup {
+    Configurable<bool> selectOmegaInSigRegion{"selectOmegaInSigRegion", true, "Select Omega candidates in signal region"};
+    Configurable<std::pair<float, float>> rangeMOmegaSignal{"rangeMOmegaSignal", {1.655f, 1.685f}, "Omega mass range for signal extraction"};
+  } omegaConfigs;
 
   // Configurables for Pions selection
   struct : ConfigurableGroup {
     Configurable<bool> selectPionInSigRegion{"selectPionInSigRegion", true, "Select Pion candidates in signal region"};
     Configurable<float> pidTPCMax{"pidTPCMax", 3.0f, "Maximum nSigma TPC"};
     Configurable<float> pidTOFMax{"pidTOFMax", 3.0f, "Maximum nSigma TOF"};
-    // Configurable<float> tofPIDThreshold{"tofPIDThreshold", 0.5f, "Minimum pT after which TOF PID is applicable"};
   } pionConfigs;
 
   // Configurables on phi pT bins
@@ -176,18 +236,28 @@ struct PhiStrangenessCorrelation {
   Configurable<std::vector<double>> binspTPhiExt{"binspTPhiExt", {0.0, 0.4, 0.8, 1.4, 2.0, 2.8, 4.0, 6.0, 10.0}, "pT bin limits for Phi extended for MC Gen"};
 
   // Configurable on K0S pT bins
-  Configurable<std::vector<double>> binspTK0S{"binspTK0S", {0.1, 0.5, 0.8, 1.2, 1.6, 2.0, 2.5, 3.0, 4.0, 6.0}, "pT bin limits for K0S"};
+  Configurable<std::vector<double>> binspTK0S{"binspTK0S", {0.0, 0.3, 0.5, 0.8, 1.2, 1.6, 2.0, 2.4, 3.0, 4.2, 6.4}, "pT bin limits for K0S"};
   Configurable<std::vector<double>> binspTK0SExt{"binspTK0SExt", {0.0, 0.1, 0.5, 0.8, 1.2, 1.6, 2.0, 2.5, 3.0, 4.0, 6.0}, "pT bin limits for K0S extended for MC Gen"};
+
+  // Configurable on Lambda pT bins
+  Configurable<std::vector<double>> binspTLambda{"binspTLambda", {0.8, 1.2, 1.6, 2.0, 2.4, 3.0, 4.2, 6.4}, "pT bin limits for Lambda"};
+  Configurable<std::vector<double>> binspTLambdaExt{"binspTLambdaExt", {0.0, 0.1, 0.5, 0.8, 1.2, 1.6, 2.0, 2.5, 3.0, 4.0, 6.0}, "pT bin limits for Lambda extended for MC Gen"};
+
+  // Configurable on Xi pT bins
+  Configurable<std::vector<double>> binspTXi{"binspTXi", {0.8, 1.2, 1.6, 2.0, 2.4, 3.0, 4.2, 6.5}, "pT bin limits for Xi"};
+  Configurable<std::vector<double>> binspTXiExt{"binspTXiExt", {0.0, 0.4, 0.8, 1.2, 1.6, 2.0, 2.5, 3.0, 4.0, 6.0}, "pT bin limits for Xi extended for MC Gen"};
+
+  // Configurable on Omega pT bins
+  Configurable<std::vector<double>> binspTOmega{"binspTOmega", {0.8, 1.2, 1.6, 2.0, 2.4, 3.0, 4.2, 6.5}, "pT bin limits for Omega"};
+  Configurable<std::vector<double>> binspTOmegaExt{"binspTOmegaExt", {0.0, 0.4, 0.8, 1.2, 1.6, 2.0, 2.5, 3.0, 4.0, 6.0}, "pT bin limits for Omega extended for MC Gen"};
 
   // Configurable on pion pT bins
   Configurable<std::vector<double>> binspTPi{"binspTPi", {0.2, 0.3, 0.4, 0.5, 0.6, 0.8, 1.0, 1.2, 1.5, 2.0, 3.0}, "pT bin limits for Pions"};
   Configurable<std::vector<double>> binspTPiExt{"binspTPiExt", {0.0, 0.2, 0.3, 0.4, 0.5, 0.6, 0.8, 1.0, 1.2, 1.5, 2.0, 3.0}, "pT bin limits for Pions extended for MC Gen"};
 
-  struct : ConfigurableGroup {
-    Configurable<bool> doK0SCorrelation{"doK0SCorrelation", true, "Enable Phi-K0S correlation"};
-    Configurable<bool> doXiCorrelation{"doXiCorrelation", false, "Enable Phi-Xi correlation"};
-    Configurable<bool> doPionCorrelation{"doPionCorrelation", true, "Enable Phi-Pion correlation"};
-  } activeCorrelationConfigs;
+  // The species correlated with the phi, by name (those of AssocParticleLabels): a train configuration then says which
+  // species were on, which an array of switches, written as bare elements, does not
+  Configurable<std::vector<std::string>> activeCorrelationTypes{"activeCorrelationTypes", {"K0S", "Lambda", "AntiLambda", "Xi", "Omega", "Pi"}, "Species correlated with the phi, any of: K0S, Lambda, AntiLambda, Xi, Omega, Pi"};
 
   // Configurables for delta y selection
   struct : ConfigurableGroup {
@@ -202,7 +272,7 @@ struct PhiStrangenessCorrelation {
     Configurable<bool> applyEfficiency{"applyEfficiency", false, "Use efficiency for filling histograms"};
     Configurable<bool> useEffInterpolation{"useEffInterpolation", false, "If true, interpolates efficiency map, else uses bin center"};
     Configurable<bool> applyPhiEfficiency{"applyPhiEfficiency", false, "Apply efficiency for Phi candidates"};
-    Configurable<bool> propagateEffError{"propagateEffError", false, "Propagate efficiency error"};
+    Configurable<bool> perPeriodEfficiency{"perPeriodEfficiency", false, "Use per period efficiency maps"};
   } efficiencyConfigs;
 
   // Configurable for event mixing
@@ -214,15 +284,21 @@ struct PhiStrangenessCorrelation {
 
   // Configurables for minimum pt selection in McGen
   struct : ConfigurableGroup {
-    Configurable<float> minPhiPt{"minPhiPt", 0.4f, "Minimum pT for Phi candidates"};
-    Configurable<float> v0SettingMinPt{"v0SettingMinPt", 0.1f, "V0 min pt"};
-    Configurable<float> cMinPionPtcut{"cMinPionPtcut", 0.2f, "Track minimum pt cut"};
+    Configurable<float> minPtPhi{"minPtPhi", 0.4f, "Minimum pT for Phi candidates"};
+    Configurable<float> minPtK0S{"minPtK0S", 0.0f, "Minimum pT for K0S candidates"};
+    Configurable<float> minPtLambda{"minPtLambda", 0.8f, "Minimum pT for Lambda candidates"};
+    Configurable<float> minPtXi{"minPtXi", 0.8f, "Minimum pT for Xi candidates"};
+    Configurable<float> minPtOmega{"minPtOmega", 0.8f, "Minimum pT for Omega candidates"};
+    Configurable<float> minPtPion{"minPtPion", 0.2f, "Minimum pT for Pion candidates"};
     Configurable<bool> bypassPtCut{"bypassPtCut", false, "Bypass the minimum pt cut at MCGen level"};
   } minPtMcGenConfigs;
 
-  // Filter on phi selected collisions
-  Filter collisionFilter = (eventSelectionType == 0 && aod::lf_selection_event::defaultSel == true) ||
-                           (eventSelectionType == 1 && aod::lf_selection_event::defaultSel == true && aod::lf_selection_event::phimesonSel == true);
+  // The generated phi of the efficiency: every channel by default, so that the phi efficiency holds the BR to K+K- as
+  // every other efficiency holds that of its channel; or phi -> K+K- only, the BR then left to be applied explicitly
+  Configurable<bool> phiEfficiencyKKOnly{"phiEfficiencyKKOnly", false, "Generated phi of the efficiency: false - every decay channel (the efficiency includes the BR to K+K-), true - phi -> K+K- only"};
+
+  // Filter on the selection level: eventSelectionType 0 keeps kDefault and above, 1 keeps kDefaultWithPhi
+  Filter collisionFilter = aod::lf_selection_event::selectionLevel > as<uint8_t>(eventSelectionType);
 
   // Defining the type of the collisions for data and MC
   using SelCollisions = soa::Filtered<soa::Join<aod::Collisions, aod::EvSels, aod::CentFT0Ms, aod::PVMults, aod::PhiStrangeEvtSelDataLike>>;
@@ -233,12 +309,20 @@ struct PhiStrangenessCorrelation {
   SliceCache cache;
 
   struct : PresliceGroup {
-    Preslice<aod::PhimesonCandidatesData> phiCandDataPerCollision = aod::lf_selection_phi_candidate::collisionId;
-    // PresliceUnsorted<aod::PhimesonCandidatesMcReco> phiCandMcRecoPerCollision = aod::lf_selection_phi_candidate::collisionId;
-    Preslice<aod::PhimesonCandidatesMcReco> phiCandMcRecoPerCollision = aod::lf_selection_phi_candidate::collisionId;
+#define DEFINE_PRESLICE(PREF, TAB_PREF, COL_ID)                                              \
+  Preslice<aod::TAB_PREF##CandidatesData> PREF##DataPerCollision = aod::COL_ID::collisionId; \
+  Preslice<aod::TAB_PREF##CandidatesMcReco> PREF##McRecoPerCollision = aod::COL_ID::collisionId;
 
-    Preslice<aod::K0sReducedCandidatesData> k0sDataPerCollision = aod::v0::collisionId;
-    Preslice<aod::K0sReducedCandidatesMcReco> k0sMcRecoPerCollision = aod::v0::collisionId;
+    // Trigger
+    DEFINE_PRESLICE(phiCand, Phimeson, lf_selection_phi_candidate)
+
+    // Associated Strangeness
+    DEFINE_PRESLICE(k0s, K0sReduced, v0)
+    DEFINE_PRESLICE(lambda, LambdaReduced, v0)
+    DEFINE_PRESLICE(antiLambda, AntiLambdaReduced, v0)
+    DEFINE_PRESLICE(xi, XiReduced, cascade)
+    DEFINE_PRESLICE(omega, OmegaReduced, cascade)
+#undef DEFINE_PRESLICE
 
     Preslice<aod::PionTracksData> pionTrackDataPerCollision = aod::track::collisionId;
     Preslice<aod::PionTracksMcReco> pionTrackMcRecoPerCollision = aod::track::collisionId;
@@ -247,79 +331,134 @@ struct PhiStrangenessCorrelation {
   } preslices;
 
   // Necessary service to retrieve efficiency maps from CCDB
-  Service<ccdb::BasicCCDBManager> ccdb;
+  Service<ccdb::BasicCCDBManager> ccdb{};
 
-  // std::shared_ptr<TH3> effMapPhi{};
-  // std::array<std::shared_ptr<TH3>, kAssocPartSize> effMapsAssoc{};
-
-  EffMapPtr effMapPhi{};
+  EffMapPtr effMapPhi;
   std::array<EffMapPtr, kAssocPartSize> effMapsAssoc{};
+  std::array<bool, kAssocPartSize> isCorrelationTypeActive{}; // from activeCorrelationTypes, in init
 
   // Binning policy and axes for mixed event
   ConfigurableAxis axisVertexMixing{"axisVertexMixing", {10, -10.0f, 10.0f}, "Z vertex axis binning for mixing"};
   ConfigurableAxis axisCentralityMixing{"axisCentralityMixing", {VARIABLE_WIDTH, 0.0f, 1.0f, 5.0f, 10.0f, 15.0f, 20.0f, 30.0f, 40.0f, 50.0f, 70.0f, 100.0f}, "Multiplicity percentage binning for mixing"};
 
   using BinningTypeVertexCent = ColumnBinningPolicy<aod::collision::PosZ, aod::cent::CentFT0M>;
-  BinningTypeVertexCent binningOnVertexAndCent{{axisVertexMixing, axisCentralityMixing}, true};
+  BinningTypeVertexCent binningOnVertexAndCent{{axisVertexMixing, axisCentralityMixing}};
 
-  static constexpr std::array<std::string_view, 2> PhiMassRegionLabels{"Signal", "Sideband"};
-  static constexpr std::array<std::string_view, kAssocPartSize> AssocParticleLabels{"K0S", "Xi", "Pi"};
+  static constexpr std::array<std::string_view, kPhiMassRegions> PhiMassRegionLabels{"Signal", "Sideband"};
+  static constexpr std::array<std::string_view, kAssocPartSize> AssocParticleLabels{"K0S", "Lambda", "AntiLambda", "Xi", "Omega", "Pi"};
 
   // Light structures to store only the necessary information for the correlation analysis at MCGen level
   struct MiniParticle {
-    float pt;
-    float y;
-    float phi;
+    float pt{};
+    float y{};
+    float phi{};
   };
 
   struct MiniEvent {
-    float multiplicity;
+    float multiplicity{};
     std::vector<MiniParticle> phiParticles;
-    std::vector<MiniParticle> k0sParticles;
-    std::vector<MiniParticle> xiParticles;
-    std::vector<MiniParticle> pionParticles;
+    std::array<std::vector<MiniParticle>, kAssocPartSize> assocParticles;
   };
 
   // Buffer for mixed event, organized as a vector of deques, one for each multiplicity bin, containing the past events with their particles of interest needed for mixing
   std::vector<std::deque<MiniEvent>> eventBuffer;
 
+  int mLastRunNumber{-1};
+
   void init(InitContext&)
   {
-    AxisSpec vertexZAxis = {100, -cutZVertex, cutZVertex, "vrtx_{Z} [cm]"}; // TO BE REMOVED
+    // From the names to the positions of AssocParticleLabels, which the loops below index
+    for (const auto& name : activeCorrelationTypes.value) {
+      const auto label = std::ranges::find(AssocParticleLabels, name);
+      if (label == AssocParticleLabels.end()) {
+        LOG(fatal) << "activeCorrelationTypes: unknown species '" << name << "', expected any of " << fmt::format("{}", fmt::join(AssocParticleLabels, ", "));
+      }
+      isCorrelationTypeActive[std::distance(AssocParticleLabels.begin(), label)] = true;
+    }
+
+    AxisSpec vertexZAxis = {100, -cutZVertex, cutZVertex, "vrtx_{Z} [cm]"};
     AxisSpec yAxis = {yConfigs.nBinsY, -yConfigs.cfgYAcceptance, yConfigs.cfgYAcceptance, "#it{y}"};
     AxisSpec deltayAxis = {yConfigs.nBinsDeltaY, -1.0f, 1.0f, "#Delta#it{y}"};
     AxisSpec deltaphiAxis = {72, -o2::constants::math::PIHalf, o2::constants::math::PIHalf * 3, "#Delta#varphi"};
-    AxisSpec multAxis = {120, 0.0f, 120.0f, "centFT0M"};
-    AxisSpec binnedmultAxis{(std::vector<double>)binsMult, "centFT0M"};
+    AxisSpec binnedmultAxis{std::vector<double>(binsMult), "centFT0M"};
     AxisSpec massPhiAxis = {200, 0.9f, 1.2f, "#it{M}_{inv} [GeV/#it{c}^{2}]"};
-    AxisSpec pTPhiAxis = {120, 0.0f, 12.0f, "#it{p}_{T} (GeV/#it{c})"};
-    AxisSpec binnedpTPhiAxis{(std::vector<double>)binspTPhi, "#it{p}_{T} (GeV/#it{c})"};
-    AxisSpec binnedpTPhiAxisExt{(std::vector<double>)binspTPhiExt, "#it{p}_{T} (GeV/#it{c})"};
+    AxisSpec binnedpTPhiAxis{std::vector<double>(binspTPhi), "#it{p}_{T} (GeV/#it{c})"};
+    AxisSpec binnedpTPhiAxisExt{std::vector<double>(binspTPhiExt), "#it{p}_{T} (GeV/#it{c})"};
     AxisSpec massK0SAxis = {200, 0.45f, 0.55f, "#it{M}_{inv} [GeV/#it{c}^{2}]"};
-    AxisSpec pTK0SAxis = {100, 0.0f, 10.0f, "#it{p}_{T} (GeV/#it{c})"};
-    AxisSpec binnedpTK0SAxis{(std::vector<double>)binspTK0S, "#it{p}_{T} (GeV/#it{c})"};
-    AxisSpec binnedpTK0SAxisExt{(std::vector<double>)binspTK0SExt, "#it{p}_{T} (GeV/#it{c})"};
+    AxisSpec binnedpTK0SAxis{std::vector<double>(binspTK0S), "#it{p}_{T} (GeV/#it{c})"};
+    AxisSpec binnedpTK0SAxisExt{std::vector<double>(binspTK0SExt), "#it{p}_{T} (GeV/#it{c})"};
+    AxisSpec massLambdaAxis = {200, 1.1f, 1.13f, "#it{M}_{inv} [GeV/#it{c}^{2}]"};
+    AxisSpec binnedpTLambdaAxis{std::vector<double>(binspTLambda), "#it{p}_{T} (GeV/#it{c})"};
+    AxisSpec binnedpTLambdaAxisExt{std::vector<double>(binspTLambdaExt), "#it{p}_{T} (GeV/#it{c})"};
+    AxisSpec massXiAxis = {200, 1.3f, 1.4f, "#it{M}_{inv} [GeV/#it{c}^{2}]"};
+    AxisSpec binnedpTXiAxis{std::vector<double>(binspTXi), "#it{p}_{T} (GeV/#it{c})"};
+    AxisSpec binnedpTXiAxisExt{std::vector<double>(binspTXiExt), "#it{p}_{T} (GeV/#it{c})"};
+    AxisSpec massOmegaAxis = {200, 1.65f, 1.7f, "#it{M}_{inv} [GeV/#it{c}^{2}]"};
+    AxisSpec binnedpTOmegaAxis{std::vector<double>(binspTOmega), "#it{p}_{T} (GeV/#it{c})"};
+    AxisSpec binnedpTOmegaAxisExt{std::vector<double>(binspTOmegaExt), "#it{p}_{T} (GeV/#it{c})"};
     AxisSpec nSigmaPiAxis = {100, -10.0f, 10.0f, "N#sigma #pi"};
-    AxisSpec pTPiAxis = {50, 0.0f, 5.0f, "#it{p}_{T} (GeV/#it{c})"};
-    AxisSpec binnedpTPiAxis{(std::vector<double>)binspTPi, "#it{p}_{T} (GeV/#it{c})"};
-    AxisSpec binnedpTPiAxisExt{(std::vector<double>)binspTPiExt, "#it{p}_{T} (GeV/#it{c})"};
+    AxisSpec binnedpTPiAxis{std::vector<double>(binspTPi), "#it{p}_{T} (GeV/#it{c})"};
+    AxisSpec binnedpTPiAxisExt{std::vector<double>(binspTPiExt), "#it{p}_{T} (GeV/#it{c})"};
+    AxisSpec pTBeyondMapAxis = {100, 0.0f, 50.0f, "#it{p}_{T} (GeV/#it{c})"}; // the binned pT axes end where these candidates begin
 
-    histos.add("phi/h3PhiData", "Invariant mass of Phi in Data", kTH3F, {binnedmultAxis, binnedpTPhiAxis, massPhiAxis});
+    std::array<AxisSpec, kAssocPartSize> massAxes = {massK0SAxis, massLambdaAxis, massLambdaAxis, massXiAxis, massOmegaAxis, nSigmaPiAxis};
+    std::array<AxisSpec, kAssocPartSize> binnedpTAxes = {binnedpTK0SAxis, binnedpTLambdaAxis, binnedpTLambdaAxis, binnedpTXiAxis, binnedpTOmegaAxis, binnedpTPiAxis};
+    std::array<AxisSpec, kAssocPartSize> binnedpTExtAxes = {binnedpTK0SAxisExt, binnedpTLambdaAxisExt, binnedpTLambdaAxisExt, binnedpTXiAxisExt, binnedpTOmegaAxisExt, binnedpTPiAxisExt};
 
-    histos.add("phiK0S/h6PhiK0SData", "Invariant mass of Phi vs Invariant mass of K0Short in Data", kTHnSparseF, {binnedmultAxis, binnedpTPhiAxis, binnedpTK0SAxis, deltayAxis, massPhiAxis, massK0SAxis});
-    histos.add("phiPi/h6PhiPiTPCData", "Invariant mass of Phi vs nSigmaTPC Pion in Data", kTHnSparseF, {binnedmultAxis, binnedpTPhiAxis, binnedpTPiAxis, deltayAxis, massPhiAxis, nSigmaPiAxis});
-    histos.add("phiPi/h6PhiPiTOFData", "Invariant mass of Phi vs nSigmaTOF Pion in Data", kTHnSparseF, {binnedmultAxis, binnedpTPhiAxis, binnedpTPiAxis, deltayAxis, massPhiAxis, nSigmaPiAxis});
+    std::array<std::string, kAssocPartSize> assocTitles = {"K0Short", "Lambda", "AntiLambda", "Xi", "Omega", "Pion"};
+    std::array<std::string, kAssocPartSize> dirNames = {"k0s", "lambda", "antilambda", "xi", "omega", "pi"};
 
-    histos.add("phiK0S/h6PhiK0SDataME", "Invariant mass of Phi vs Invariant mass of K0Short in Data ME", kTHnSparseF, {binnedmultAxis, binnedpTPhiAxis, binnedpTK0SAxis, deltayAxis, massPhiAxis, massK0SAxis});
-    histos.add("phiPi/h6PhiPiTPCDataME", "Invariant mass of Phi vs nSigmaTPC Pion in Data ME", kTHnSparseF, {binnedmultAxis, binnedpTPhiAxis, binnedpTPiAxis, deltayAxis, massPhiAxis, nSigmaPiAxis});
-    histos.add("phiPi/h6PhiPiTOFDataME", "Invariant mass of Phi vs nSigmaTOF Pion in Data ME", kTHnSparseF, {binnedmultAxis, binnedpTPhiAxis, binnedpTPiAxis, deltayAxis, massPhiAxis, nSigmaPiAxis});
+    histos.add("phi/h3PhiData", "Invariant mass of Phi in Data", kTH3F, {binnedmultAxis, binnedpTPhiAxis, massPhiAxis}, true);
 
-    for (const auto& label : PhiMassRegionLabels) {
-      histos.add(fmt::format("phiK0S/h5PhiK0SData{}", label).c_str(), "Deltay vs deltaphi for Phi and K0Short in Data", kTHnSparseF, {binnedmultAxis, binnedpTPhiAxis, binnedpTK0SAxis, deltayAxis, deltaphiAxis});
-      histos.add(fmt::format("phiPi/h5PhiPiData{}", label).c_str(), "Deltay vs deltaphi for Phi and Pion in Data", kTHnSparseF, {binnedmultAxis, binnedpTPhiAxis, binnedpTPiAxis, deltayAxis, deltaphiAxis});
+    // Entries dropped because an efficiency could not be computed (see computeWeight), in the coordinates of the
+    // particle whose efficiency failed: SE counts phi candidates (each with all its pairs) and pairs lost to the
+    // associated efficiency, ME the pairs lost to the associated efficiency (its phi are those of SE)
+    histos.add("zeroEfficiency/SE/h3Phi", "Phi candidates dropped for zero Phi efficiency, SE", kTH3F, {binnedmultAxis, binnedpTPhiAxis, yAxis});
 
-      histos.add(fmt::format("phiK0S/h5PhiK0SDataME{}", label).c_str(), "Deltay vs deltaphi for Phi and K0Short in Data ME", kTHnSparseF, {binnedmultAxis, binnedpTPhiAxis, binnedpTK0SAxis, deltayAxis, deltaphiAxis});
-      histos.add(fmt::format("phiPi/h5PhiPiDataME{}", label).c_str(), "Deltay vs deltaphi for Phi and Pion in Data ME", kTHnSparseF, {binnedmultAxis, binnedpTPhiAxis, binnedpTPiAxis, deltayAxis, deltaphiAxis});
+    // Entries dropped because the particle is at or beyond the last pT bin of its efficiency map (isPhiBeyondMap,
+    // isAssocBeyondMap), counted as zeroEfficiency/ is
+    histos.add("outOfMap/SE/h3Phi", "Phi candidates dropped beyond the Phi efficiency map, SE", kTH3F, {binnedmultAxis, pTBeyondMapAxis, yAxis});
+
+    histos.add("phi/h4PhiMCReco", "Phi in MC Reco", kTHnSparseF, {vertexZAxis, binnedmultAxis, binnedpTPhiAxis, yAxis});
+    histos.add("phi/h3PhiMCGen", "Phi in MC Gen", kTH3F, {binnedmultAxis, binnedpTPhiAxis, yAxis});
+    histos.add("phi/h4PhiMCGenAssocReco", "Phi in MC Gen Assoc Reco", kTHnSparseF, {vertexZAxis, binnedmultAxis, binnedpTPhiAxis, yAxis});
+
+    histos.add("phi/h3PhiMCClosureGen", "Phi in MC Gen for MC Closure Test", kTH3F, {binnedmultAxis, binnedpTPhiAxisExt, yAxis});
+
+    for (size_t i = 0; i < kAssocPartSize; ++i) {
+      std::string pName(AssocParticleLabels[i]);
+      std::string pTitle = assocTitles[i];
+      std::string dir = dirNames[i];
+
+      if (i == kPion) {
+        histos.add("phiPi/h6PhiPiTPCData", "Invariant mass of Phi vs nSigmaTPC of Pion in Data", kTHnSparseF, {binnedmultAxis, binnedpTPhiAxis, binnedpTAxes[i], deltayAxis, massPhiAxis, massAxes[i]}, true);
+        histos.add("phiPi/h6PhiPiTPCDataME", "Invariant mass of Phi vs nSigmaTPC of Pion in Data ME", kTHnSparseF, {binnedmultAxis, binnedpTPhiAxis, binnedpTAxes[i], deltayAxis, massPhiAxis, massAxes[i]}, true);
+        histos.add("phiPi/h6PhiPiTOFData", "Invariant mass of Phi vs nSigmaTOF of Pion in Data", kTHnSparseF, {binnedmultAxis, binnedpTPhiAxis, binnedpTAxes[i], deltayAxis, massPhiAxis, massAxes[i]}, true);
+        histos.add("phiPi/h6PhiPiTOFDataME", "Invariant mass of Phi vs nSigmaTOF of Pion in Data ME", kTHnSparseF, {binnedmultAxis, binnedpTPhiAxis, binnedpTAxes[i], deltayAxis, massPhiAxis, massAxes[i]}, true);
+      } else {
+        histos.add(fmt::format("phi{}/h6Phi{}Data", pName, pName).c_str(), fmt::format("Invariant mass of Phi vs Invariant mass of {} in Data", pTitle).c_str(), kTHnSparseF, {binnedmultAxis, binnedpTPhiAxis, binnedpTAxes[i], deltayAxis, massPhiAxis, massAxes[i]}, true);
+        histos.add(fmt::format("phi{}/h6Phi{}DataME", pName, pName).c_str(), fmt::format("Invariant mass of Phi vs Invariant mass of {} in Data ME", pTitle).c_str(), kTHnSparseF, {binnedmultAxis, binnedpTPhiAxis, binnedpTAxes[i], deltayAxis, massPhiAxis, massAxes[i]}, true);
+      }
+
+      for (const auto& label : PhiMassRegionLabels) {
+        histos.add(fmt::format("phi{}/h5Phi{}Data{}", pName, pName, label).c_str(), fmt::format("Deltay vs deltaphi for Phi and {} in Data", pTitle).c_str(), kTHnSparseF, {binnedmultAxis, binnedpTPhiAxis, binnedpTAxes[i], deltayAxis, deltaphiAxis}, true);
+        histos.add(fmt::format("phi{}/h5Phi{}DataME{}", pName, pName, label).c_str(), fmt::format("Deltay vs deltaphi for Phi and {} in Data ME", pTitle).c_str(), kTHnSparseF, {binnedmultAxis, binnedpTPhiAxis, binnedpTAxes[i], deltayAxis, deltaphiAxis}, true);
+      }
+
+      histos.add(fmt::format("zeroEfficiency/SE/h3{}", pName).c_str(), fmt::format("Phi-{} pairs dropped for zero {} efficiency, SE", pTitle, pTitle).c_str(), kTH3F, {binnedmultAxis, binnedpTAxes[i], yAxis});
+      histos.add(fmt::format("zeroEfficiency/ME/h3{}", pName).c_str(), fmt::format("Phi-{} pairs dropped for zero {} efficiency, ME", pTitle, pTitle).c_str(), kTH3F, {binnedmultAxis, binnedpTAxes[i], yAxis});
+      histos.add(fmt::format("outOfMap/SE/h3{}", pName).c_str(), fmt::format("Phi-{} pairs dropped beyond the {} efficiency map, SE", pTitle, pTitle).c_str(), kTH3F, {binnedmultAxis, pTBeyondMapAxis, yAxis});
+      histos.add(fmt::format("outOfMap/ME/h3{}", pName).c_str(), fmt::format("Phi-{} pairs dropped beyond the {} efficiency map, ME", pTitle, pTitle).c_str(), kTH3F, {binnedmultAxis, pTBeyondMapAxis, yAxis});
+
+      // h4<X>MCReco is cut in the signal region (mass window, pion nSigma window) only if select<X>InSigRegion is on,
+      // as the pairs are (isAssocValid). With selectPionInSigRegion off, the pions' is the efficiency without the
+      // window, whose own efficiency is then taken from the producer's nSigma histograms (MC) or from the data fits
+      histos.add(fmt::format("{}/h4{}MCReco", dir, pName).c_str(), fmt::format("{} in MC Reco", pTitle).c_str(), kTHnSparseF, {vertexZAxis, binnedmultAxis, binnedpTAxes[i], yAxis});
+      histos.add(fmt::format("{}/h3{}MCGen", dir, pName).c_str(), fmt::format("{} in MC Gen", pTitle).c_str(), kTH3F, {binnedmultAxis, binnedpTAxes[i], yAxis});
+      histos.add(fmt::format("{}/h4{}MCGenAssocReco", dir, pName).c_str(), fmt::format("{} in MC Gen Assoc Reco", pTitle).c_str(), kTHnSparseF, {vertexZAxis, binnedmultAxis, binnedpTAxes[i], yAxis});
+
+      histos.add(fmt::format("phi{}/h5Phi{}ClosureMCGen", pName, pName).c_str(), fmt::format("Deltay vs deltaphi for Phi and {} in MCGen", pTitle).c_str(), kTHnSparseF, {binnedmultAxis, binnedpTPhiAxisExt, binnedpTExtAxes[i], deltayAxis, deltaphiAxis});
+      histos.add(fmt::format("phi{}/h5Phi{}ClosureMCGenME", pName, pName).c_str(), fmt::format("Deltay vs deltaphi for Phi and {} in MCGen ME", pTitle).c_str(), kTHnSparseF, {binnedmultAxis, binnedpTPhiAxisExt, binnedpTExtAxes[i], deltayAxis, deltaphiAxis});
     }
 
     histos.add("event/hRecoMCMultiplicityPercent", "RecoMC Multiplicity Percentile", kTH1F, {binnedmultAxis});
@@ -329,26 +468,6 @@ struct PhiStrangenessCorrelation {
     histos.add("event/hGenMCAssocRecoMultiplicityPercent", "Generated MC associated Multiplicity Percentile", kTH1F, {binnedmultAxis});
     histos.add("event/h2GenMCAssocRecoVertexZvsMult", "Generated MC associated reco Vertex Z vs multiplicity", kTH2F, {vertexZAxis, binnedmultAxis});
 
-    histos.add("phi/h4PhiMCReco", "Phi in MC Reco", kTHnSparseF, {vertexZAxis, binnedmultAxis, binnedpTPhiAxis, yAxis});
-    histos.add("phi/h3PhiMCGen", "Phi in MC Gen", kTH3F, {binnedmultAxis, binnedpTPhiAxis, yAxis});
-    histos.add("phi/h4PhiMCGenAssocReco", "Phi in MC Gen Assoc Reco", kTHnSparseF, {vertexZAxis, binnedmultAxis, binnedpTPhiAxis, yAxis});
-
-    histos.add("k0s/h4K0SMCReco", "K0S in MC Reco", kTHnSparseF, {vertexZAxis, binnedmultAxis, binnedpTK0SAxis, yAxis});
-    histos.add("k0s/h3K0SMCGen", "K0S in MC Gen", kTH3F, {binnedmultAxis, binnedpTK0SAxis, yAxis});
-    histos.add("k0s/h4K0SMCGenAssocReco", "K0S in MC Gen Assoc Reco", kTHnSparseF, {vertexZAxis, binnedmultAxis, binnedpTK0SAxis, yAxis});
-
-    histos.add("pi/h4PiMCReco", "Pion in MC Reco", kTHnSparseF, {vertexZAxis, binnedmultAxis, binnedpTPiAxis, yAxis});
-    histos.add("pi/h3PiMCGen", "Pion in MC Gen", kTH3F, {binnedmultAxis, binnedpTPiAxis, yAxis});
-    histos.add("pi/h4PiMCGenAssocReco", "Pion in MC Gen Assoc Reco", kTHnSparseF, {vertexZAxis, binnedmultAxis, binnedpTPiAxis, yAxis});
-
-    histos.add("phi/h3PhiMCClosureGen", "Phi in MC Gen for MC Closure Test", kTH3F, {binnedmultAxis, binnedpTPhiAxisExt, yAxis});
-
-    histos.add("phiK0S/h5PhiK0SClosureMCGen", "Deltay vs deltaphi for Phi and K0Short in MCGen", kTHnSparseF, {binnedmultAxis, binnedpTPhiAxisExt, binnedpTK0SAxisExt, deltayAxis, deltaphiAxis});
-    histos.add("phiPi/h5PhiPiClosureMCGen", "Deltay vs deltaphi for Phi and Pion in MCGen", kTHnSparseF, {binnedmultAxis, binnedpTPhiAxisExt, binnedpTPiAxisExt, deltayAxis, deltaphiAxis});
-
-    histos.add("phiK0S/h5PhiK0SClosureMCGenME", "Deltay vs deltaphi for Phi and K0Short in MCGen ME", kTHnSparseF, {binnedmultAxis, binnedpTPhiAxisExt, binnedpTK0SAxisExt, deltayAxis, deltaphiAxis});
-    histos.add("phiPi/h5PhiPiClosureMCGenME", "Deltay vs deltaphi for Phi and Pion in MCGen ME", kTHnSparseF, {binnedmultAxis, binnedpTPhiAxisExt, binnedpTPiAxisExt, deltayAxis, deltaphiAxis});
-
     // Load efficiency maps from CCDB
     if (efficiencyConfigs.applyEfficiency) {
       ccdb->setURL(ccdbUrl);
@@ -356,93 +475,106 @@ struct PhiStrangenessCorrelation {
       ccdb->setLocalObjectValidityChecking();
       ccdb->setFatalWhenNull(false);
 
-      /*for (int i = 0; i < ParticleOfInterestSize; ++i) {
-        loadEfficiencyMapFromCCDB(static_cast<ParticleOfInterest>(i));
-      }*/
-      loadEfficiencyMaps();
+      if (!efficiencyConfigs.perPeriodEfficiency) {
+        loadEfficiencyMaps();
+      }
     }
 
     eventBuffer.resize(binsMult->size() - 1);
   }
 
-  void fetchSingleEfficiencyMapFromCCDB(EffMapPtr& effMap, std::string_view particleName)
+  void fetchSingleEfficiencyMapFromCCDB(EffMapPtr& effMap, std::string_view particleName, std::optional<int> runNumber = std::nullopt)
   {
     std::string path = fmt::format("{}{}", ccdbEfficiencyPath.value, particleName);
 
-    if (auto map3D = std::shared_ptr<TH3>(ccdb->get<TH3D>(path))) {
+    // Fetch once as TH1, the common base, and dispatch on the actual type: the CCDB cache is keyed by path only and
+    // hands back whatever it holds cast to the requested type, so asking the same path as TH3D and then as TH2D
+    // would return a TH2 as a non-null TH3 on a cache hit
+    const TH1* map = runNumber ? ccdb->getForRun<TH1>(path, *runNumber) : ccdb->get<TH1>(path);
+
+    if (const auto* map3D = dynamic_cast<const TH3*>(map)) {
       effMap = map3D;
-      LOG(info) << "Efficiency map (TH3) for " << particleName << " loaded from CCDB";
+      LOG(debug) << "Efficiency map (TH3) for " << particleName << " loaded from CCDB";
       return;
     }
 
-    if (auto map2D = std::shared_ptr<TH2>(ccdb->get<TH2D>(path))) {
+    if (const auto* map2D = dynamic_cast<const TH2*>(map)) {
       effMap = map2D;
-      LOG(info) << "Efficiency map (TH2) for " << particleName << " loaded from CCDB";
+      LOG(debug) << "Efficiency map (TH2) for " << particleName << " loaded from CCDB";
       return;
     }
 
-    LOG(fatal) << "Could not load efficiency map (neither TH3 nor TH2) for " << particleName << " from CCDB!";
+    std::string runSuffix = runNumber ? fmt::format(" for run {}", *runNumber) : "";
+    LOG(fatal) << "Could not load efficiency map (neither TH3 nor TH2) for " << particleName << " from CCDB" << runSuffix << "!";
   }
 
-  void loadEfficiencyMaps()
+  void loadEfficiencyMaps(std::optional<int> runNumber = std::nullopt)
   {
-    // Load the Trigger (Phi) map if requested by analysis method
-    if (efficiencyConfigs.applyPhiEfficiency)
-      fetchSingleEfficiencyMapFromCCDB(effMapPhi, "Phi");
+    if (runNumber) {
+      if (*runNumber == mLastRunNumber) {
+        return;
+      }
+      mLastRunNumber = *runNumber;
+    }
 
-    // Map the user configurations for the associated particles
-    bool doAssocCorrelations[kAssocPartSize] = {activeCorrelationConfigs.doK0SCorrelation, activeCorrelationConfigs.doXiCorrelation, activeCorrelationConfigs.doPionCorrelation};
+    // Load the Trigger (Phi) map if requested by analysis method
+    if (efficiencyConfigs.applyPhiEfficiency) {
+      fetchSingleEfficiencyMapFromCCDB(effMapPhi, "Phi", runNumber);
+    }
 
     // Only load the associated maps that are explicitly enabled
     for (size_t i = 0; i < kAssocPartSize; ++i) {
-      if (doAssocCorrelations[i])
-        fetchSingleEfficiencyMapFromCCDB(effMapsAssoc[i], AssocParticleLabels[i]);
+      if (isCorrelationTypeActive[i]) {
+        fetchSingleEfficiencyMapFromCCDB(effMapsAssoc[i], AssocParticleLabels[i], runNumber);
+      }
+    }
+
+    if (runNumber) {
+      LOG(info) << "Efficiency maps successfully updated from CCDB for run " << *runNumber;
+    } else {
+      LOG(info) << "Global efficiency maps successfully loaded from CCDB";
     }
   }
 
-  /*void loadEfficiencyMapFromCCDB(ParticleOfInterest poi)
-  {
-    effMaps[poi] = std::shared_ptr<TH3>(ccdb->get<TH3D>(fmt::format("{}{}", ccdbEfficiencyPath.value, particleOfInterestLabels[poi])));
-    if (!effMaps[poi])
-      LOG(fatal) << "Could not load efficiency map for " << particleOfInterestLabels[poi] << "!";
-    LOG(info) << "Efficiency map for " << particleOfInterestLabels[poi] << " loaded from CCDB";
-  }*/
-
-  // Compute weight based on efficiencies
+  // Weight of an entry: the inverse of the product of the efficiencies of the maps it reads. Only the weight goes into
+  // the histograms, whose Sumw2 then gives the statistical variance, sum of w^2. The uncertainty of the maps is not
+  // added per entry: it is the same for every entry reading a map bin, so it adds linearly within the bin, which a
+  // per-entry sum in quadrature underestimates by sqrt(N); it is propagated offline.
+  //
+  // Empty when an efficiency cannot be computed: a map bin without reconstructed MC, or a candidate outside the map,
+  // reads 0, and interpolation near such bins can give a non-positive or non-finite value. Such an entry is dropped and
+  // counted (zeroEfficiency/), as the candidates beyond the last pT bin of the maps are (outOfMap/): a weight of 1
+  // instead would mix corrected and uncorrected entries in one bin
   template <typename... BoundEffMaps>
-  std::pair<float, float> computeWeightAndError(const BoundEffMaps&... boundEffMaps)
+  std::optional<float> computeWeight(const BoundEffMaps&... boundEffMaps)
   {
-    if (!efficiencyConfigs.applyEfficiency)
-      return {1.0f, 0.0f};
+    if (!efficiencyConfigs.applyEfficiency) {
+      return 1.0f;
+    }
 
     float effTot = 1.0f;
-    float relErrSqSum = 0.0f;
 
     auto processMap = [&](const auto& boundMap) {
-      auto [eff, err] = boundMap.getBinEfficiencyAndError(); // Unpack efficiency and error from the map
-
-      if (efficiencyConfigs.useEffInterpolation) {
-        eff = boundMap.interpolateEfficiency();
-        // For simplicity, we keep the error from the bin content even when interpolating, but this can be refined if needed
+      const float eff = efficiencyConfigs.useEffInterpolation ? boundMap.interpolateEfficiency() : boundMap.getBinEfficiency();
+      if (!(eff > 0.0f) || !std::isfinite(eff)) {
+        return false;
       }
-
       effTot *= eff;
-
-      if (eff > 0.0f) {
-        float mapErr = efficiencyConfigs.propagateEffError ? err : 0.0f; // Optionally propagate error, otherwise treat as zero
-        relErrSqSum += (mapErr / eff) * (mapErr / eff);
-      }
+      return true;
     };
 
-    (processMap(boundEffMaps), ...); // Fold expression to process all bound efficiency maps
+    if (!(processMap(boundEffMaps) && ...)) { // Fold expression, stops at the first efficiency that cannot be computed
+      return std::nullopt;
+    }
 
-    if (effTot <= 0.0f)
-      return {1.0f, 0.0f};
+    return 1.0f / effTot;
+  }
 
-    float weight = 1.0f / effTot;
-    float weightErr = weight * std::sqrt(relErrSqSum); // Propagate relative error to the weight
-
-    return {weight, weightErr};
+  template <AssociatedParticleType PartType>
+  std::optional<float> computePhiAssocWeight(float multiplicity, const auto& phiCand, const auto& assocCand)
+  {
+    return computeWeight(BoundEfficiencyMap(effMapPhi, multiplicity, phiCand.pt(), phiCand.y()),
+                         BoundEfficiencyMap(effMapsAssoc[PartType], multiplicity, assocCand.pt(), assocCand.y()));
   }
 
   float getDeltaPhi(float phiTrigger, float phiAssociated)
@@ -452,459 +584,392 @@ struct PhiStrangenessCorrelation {
 
   int getCentBin(float multiplicity)
   {
-    if (multiplicity < binsMult->front() || multiplicity >= binsMult->back())
+    if (multiplicity < binsMult->front() || multiplicity >= binsMult->back()) {
       return -1;
+    }
 
     auto it = std::upper_bound(binsMult->begin(), binsMult->end(), multiplicity);
     return std::distance(binsMult->begin(), it) - 1;
   }
 
-  template <typename THist, typename... Args>
-  void customFillHist(auto histId, const std::pair<float, float>& weightPair, Args... coords)
+  template <AssociatedParticleType PartType>
+  auto getPreslice()
   {
-    auto hist = histos.get<THist>(histId);
-    if (!hist) {
+    if constexpr (PartType == kK0S) {
+      return preslices.k0sMcRecoPerCollision;
+    } else if constexpr (PartType == kLambda) {
+      return preslices.lambdaMcRecoPerCollision;
+    } else if constexpr (PartType == kAntiLambda) {
+      return preslices.antiLambdaMcRecoPerCollision;
+    } else if constexpr (PartType == kXi) {
+      return preslices.xiMcRecoPerCollision;
+    } else if constexpr (PartType == kOmega) {
+      return preslices.omegaMcRecoPerCollision;
+    } else if constexpr (PartType == kPion) {
+      return preslices.pionTrackMcRecoPerCollision;
+    } else {
+      static_assert(PartType == kK0S || PartType == kLambda || PartType == kAntiLambda ||
+                      PartType == kXi || PartType == kOmega || PartType == kPion,
+                    "Unsupported particle type in getPreslice");
+      return preslices.k0sMcRecoPerCollision;
+    }
+  }
+
+  template <AssociatedParticleType PartType>
+  float getMinGenPt() const
+  {
+    if constexpr (PartType == kK0S) {
+      return minPtMcGenConfigs.minPtK0S.value;
+    } else if constexpr (PartType == kLambda || PartType == kAntiLambda) {
+      return minPtMcGenConfigs.minPtLambda.value;
+    } else if constexpr (PartType == kXi) {
+      return minPtMcGenConfigs.minPtXi.value;
+    } else if constexpr (PartType == kOmega) {
+      return minPtMcGenConfigs.minPtOmega.value;
+    } else if constexpr (PartType == kPion) {
+      return minPtMcGenConfigs.minPtPion.value;
+    } else {
+      static_assert(PartType == kK0S || PartType == kLambda || PartType == kAntiLambda ||
+                      PartType == kXi || PartType == kOmega || PartType == kPion,
+                    "Unsupported particle type in getMinGenPt");
+      return 0.f;
+    }
+  }
+
+  // A candidate at or beyond the last pT bin of its efficiency map has no efficiency to read: with the efficiencies
+  // applied it is dropped, and counted in outOfMap/
+  bool isPhiBeyondMap(float pt)
+  {
+    return efficiencyConfigs.applyEfficiency && efficiencyConfigs.applyPhiEfficiency && pt >= binspTPhi.value.back();
+  }
+
+  template <AssociatedParticleType PartType>
+  bool isAssocBeyondMap(float pt)
+  {
+    if (!efficiencyConfigs.applyEfficiency) {
+      return false;
+    }
+    if constexpr (PartType == kK0S) {
+      return pt >= binspTK0S.value.back();
+    } else if constexpr (PartType == kLambda || PartType == kAntiLambda) {
+      return pt >= binspTLambda.value.back();
+    } else if constexpr (PartType == kXi) {
+      return pt >= binspTXi.value.back();
+    } else if constexpr (PartType == kOmega) {
+      return pt >= binspTOmega.value.back();
+    } else {
+      static_assert(PartType == kPion, "Unsupported particle type in isAssocBeyondMap");
+      return pt >= binspTPi.value.back();
+    }
+  }
+
+  // The signal-region selection (mass or nSigma window) of an associated candidate, for the pairs and for the MC
+  // reconstructed of the efficiency alike; the pT range of the efficiency maps is checked apart (isAssocBeyondMap), only
+  // where an efficiency is applied
+  template <AssociatedParticleType PartType, typename TAssoc>
+  bool isAssocValid(TAssoc const& assoc)
+  {
+    if constexpr (PartType == kK0S) {
+      const bool applyMassCut = (analysisMode == kDeltaYvsDeltaPhi) && k0sConfigs.selectK0sInSigRegion;
+      const auto& [minMass, maxMass] = k0sConfigs.rangeMK0sSignal.value;
+      return !applyMassCut || assoc.inMassRegion(minMass, maxMass);
+    } else if constexpr (PartType == kLambda || PartType == kAntiLambda) {
+      const bool applyMassCut = (analysisMode == kDeltaYvsDeltaPhi) && lambdaConfigs.selectLambdaInSigRegion;
+      const auto& [minMass, maxMass] = lambdaConfigs.rangeMLambdaSignal.value;
+      return !applyMassCut || assoc.inMassRegion(minMass, maxMass);
+    } else if constexpr (PartType == kXi) {
+      const bool applyMassCut = (analysisMode == kDeltaYvsDeltaPhi) && xiConfigs.selectXiInSigRegion;
+      const auto& [minMass, maxMass] = xiConfigs.rangeMXiSignal.value;
+      return !applyMassCut || assoc.inMassRegion(minMass, maxMass);
+    } else if constexpr (PartType == kOmega) {
+      const bool applyMassCut = (analysisMode == kDeltaYvsDeltaPhi) && omegaConfigs.selectOmegaInSigRegion;
+      const auto& [minMass, maxMass] = omegaConfigs.rangeMOmegaSignal.value;
+      return !applyMassCut || assoc.inMassRegion(minMass, maxMass);
+    } else if constexpr (PartType == kPion) {
+      const bool applyNSigmaCut = (analysisMode == kDeltaYvsDeltaPhi) && pionConfigs.selectPionInSigRegion;
+      return !applyNSigmaCut || assoc.inNSigmaRegion(pionConfigs.pidTPCMax, pionConfigs.pidTOFMax);
+    } else {
+      static_assert(PartType == kK0S || PartType == kLambda || PartType == kAntiLambda ||
+                      PartType == kXi || PartType == kOmega || PartType == kPion,
+                    "Unsupported particle type in isAssocValid");
+      return false;
+    }
+  }
+
+  template <AssociatedParticleType PartType>
+  bool isGenSpeciesValid(const auto& mcParticle, bool allowBypass) const
+  {
+    return mcParticle.isPhysicalPrimary() && (allowBypass || mcParticle.pt() >= getMinGenPt<PartType>());
+  }
+
+  template <AssociatedParticleType PartType, bool IsME, typename TPhiCand, typename TAssoc>
+  void fillPhiAssocCorrelation(TPhiCand const& phiCand, TAssoc const& assoc, float multiplicity, float weight)
+  {
+    const std::array<std::pair<float, float>, kPhiMassRegions> phiMassRegions = {phiConfigs.rangeMPhiSignal, phiConfigs.rangeMPhiSideband};
+
+    float deltaY = phiCand.y() - assoc.y();
+    float deltaPhi = getDeltaPhi(phiCand.phi(), assoc.phi());
+
+    if (analysisMode == kMassvsMass) {
+
+#define FILL_MASS_CASE(PART_ENUM, PART_STR)                                                                                                         \
+  if constexpr (PartType == PART_ENUM) {                                                                                                            \
+    if constexpr (IsME) {                                                                                                                           \
+      histos.fill(HIST("phi" PART_STR "/h6Phi" PART_STR "DataME"), multiplicity, phiCand.pt(), assoc.pt(), deltaY, phiCand.m(), assoc.m(), weight); \
+    } else {                                                                                                                                        \
+      histos.fill(HIST("phi" PART_STR "/h6Phi" PART_STR "Data"), multiplicity, phiCand.pt(), assoc.pt(), deltaY, phiCand.m(), assoc.m(), weight);   \
+    }                                                                                                                                               \
+  }
+
+      FILL_MASS_CASE(kK0S, "K0S");
+      FILL_MASS_CASE(kLambda, "Lambda");
+      FILL_MASS_CASE(kAntiLambda, "AntiLambda");
+      FILL_MASS_CASE(kXi, "Xi");
+      FILL_MASS_CASE(kOmega, "Omega");
+      if constexpr (PartType == kPion) {
+        if constexpr (IsME) {
+          histos.fill(HIST("phiPi/h6PhiPiTPCDataME"), multiplicity, phiCand.pt(), assoc.pt(), deltaY, phiCand.m(), assoc.nSigmaTPC(), weight);
+          histos.fill(HIST("phiPi/h6PhiPiTOFDataME"), multiplicity, phiCand.pt(), assoc.pt(), deltaY, phiCand.m(), assoc.nSigmaTOF(), weight);
+        } else {
+          histos.fill(HIST("phiPi/h6PhiPiTPCData"), multiplicity, phiCand.pt(), assoc.pt(), deltaY, phiCand.m(), assoc.nSigmaTPC(), weight);
+          histos.fill(HIST("phiPi/h6PhiPiTOFData"), multiplicity, phiCand.pt(), assoc.pt(), deltaY, phiCand.m(), assoc.nSigmaTOF(), weight);
+        }
+      }
+#undef FILL_MASS_CASE
+
+    } else if (analysisMode == kDeltaYvsDeltaPhi) {
+      std::function<void()> fillSignal;
+      std::function<void()> fillSideband;
+
+#define FILL_DYDP_CASE(PART_ENUM, PART_STR)                                                                                                                             \
+  if constexpr (PartType == PART_ENUM) {                                                                                                                                \
+    if constexpr (IsME) {                                                                                                                                               \
+      fillSignal = [&]() { histos.fill(HIST("phi" PART_STR "/h5Phi" PART_STR "DataMESignal"), multiplicity, phiCand.pt(), assoc.pt(), deltaY, deltaPhi, weight); };     \
+      fillSideband = [&]() { histos.fill(HIST("phi" PART_STR "/h5Phi" PART_STR "DataMESideband"), multiplicity, phiCand.pt(), assoc.pt(), deltaY, deltaPhi, weight); }; \
+    } else {                                                                                                                                                            \
+      fillSignal = [&]() { histos.fill(HIST("phi" PART_STR "/h5Phi" PART_STR "DataSignal"), multiplicity, phiCand.pt(), assoc.pt(), deltaY, deltaPhi, weight); };       \
+      fillSideband = [&]() { histos.fill(HIST("phi" PART_STR "/h5Phi" PART_STR "DataSideband"), multiplicity, phiCand.pt(), assoc.pt(), deltaY, deltaPhi, weight); };   \
+    }                                                                                                                                                                   \
+  }
+
+      FILL_DYDP_CASE(kK0S, "K0S");
+      FILL_DYDP_CASE(kLambda, "Lambda");
+      FILL_DYDP_CASE(kAntiLambda, "AntiLambda");
+      FILL_DYDP_CASE(kXi, "Xi");
+      FILL_DYDP_CASE(kOmega, "Omega");
+      FILL_DYDP_CASE(kPion, "Pi");
+#undef FILL_DYDP_CASE
+
+      static_for<0, kPhiMassRegions - 1>([&](auto i_idx) {
+        constexpr unsigned int Idx = i_idx.value;
+        const auto& [minMassPhi, maxMassPhi] = phiMassRegions[Idx];
+        if (!phiCand.inMassRegion(minMassPhi, maxMassPhi)) {
+          return;
+        }
+        if constexpr (Idx == kSignalRegion)
+          fillSignal();
+        else
+          fillSideband();
+      });
+    }
+  }
+
+  template <AssociatedParticleType PartType, bool IsME, typename TPhiCand, typename TAssoc>
+  void processOneAssocPair(TPhiCand const& phiCand, TAssoc const& assoc, float multiplicity)
+  {
+    if (isAssocBeyondMap<PartType>(assoc.pt())) {
+      if constexpr (IsME) {
+        histos.fill(HIST("outOfMap/ME/h3") + HIST(AssocParticleLabels[PartType]), multiplicity, assoc.pt(), assoc.y());
+      } else {
+        histos.fill(HIST("outOfMap/SE/h3") + HIST(AssocParticleLabels[PartType]), multiplicity, assoc.pt(), assoc.y());
+      }
       return;
     }
 
-    // Extract the weight and its propagated uncertainty
-    auto [w, wErr] = weightPair;
-
-    // Find the global bin number for the given physical coordinates
-    int bin = hist->FindFixBin(coords...);
-
-    // Retrieve the previous bin content and its absolute error
-    double prevContent = hist->GetBinContent(bin);
-    double prevErr = hist->GetBinError(bin);
-
-    // Calculate the new content by adding the current weight
-    double newContent = prevContent + w;
-
-    // Error propagation in quadrature:
-    // prevErr^2 : previous accumulated variance
-    // (w * w)   : statistical fluctuation added by this specific particle count
-    // (wErr * wErr) : systematic uncertainty added by the efficiency map inaccuracy
-    double newErr = std::sqrt(prevErr * prevErr + (w * w) + (wErr * wErr));
-
-    // Update the histogram bin
-    hist->SetBinContent(bin, newContent);
-    hist->SetBinError(bin, newErr);
-  }
-
-  template <typename... Args>
-  void customFillTHn(auto histId, const std::pair<float, float>& weightPair, Args... coords)
-  {
-    auto hist = histos.get<THnSparse>(histId);
-    if (!hist) {
+    if (!isAssocValid<PartType>(assoc)) {
       return;
     }
 
-    // Extract the weight and its propagated uncertainty
-    auto [w, wErr] = weightPair;
+    // The callers have already checked the phi efficiency, so a weight that cannot be computed here comes from the
+    // associated one
+    const auto weight = computePhiAssocWeight<PartType>(multiplicity, phiCand, assoc);
+    if (!weight) {
+      if constexpr (IsME) {
+        histos.fill(HIST("zeroEfficiency/ME/h3") + HIST(AssocParticleLabels[PartType]), multiplicity, assoc.pt(), assoc.y());
+      } else {
+        histos.fill(HIST("zeroEfficiency/SE/h3") + HIST(AssocParticleLabels[PartType]), multiplicity, assoc.pt(), assoc.y());
+      }
+      return;
+    }
 
-    // Create an array of floats for the coordinates to pass to GetBin and SetBinContent
-    double coordArray[] = {static_cast<double>(coords)...};
-
-    // Find the bin number.
-    // The 'true' flag is mandatory: it allocates the bin in memory if it doesn't exist yet.
-    auto bin = hist->GetBin(coordArray, true);
-
-    // Retrieve the previous content and the squared error (variance)
-    double prevContent = hist->GetBinContent(bin);
-    double prevErr2 = hist->GetBinError2(bin);
-
-    // Calculate the new content
-    double newContent = prevContent + w;
-
-    // Add the new variances to the accumulated variance
-    // (w * w) is the statistical term, (wErr * wErr) is the map uncertainty term
-    double newErr2 = prevErr2 + (w * w) + (wErr * wErr);
-
-    // Update the THnSparse bin
-    hist->SetBinContent(bin, newContent);
-    hist->SetBinError2(bin, newErr2); // Note: SetBinError2 takes the squared error directly
+    fillPhiAssocCorrelation<PartType, IsME>(phiCand, assoc, multiplicity, *weight);
   }
 
-  template <typename TCollision, typename TPhiCands, typename TK0SCands, typename TPionCands>
-  void processPhiK0SPionSE(TCollision const& collision, TPhiCands const& phiCandidates, TK0SCands const& k0sReduced, TPionCands const& pionTracks)
+  template <AssociatedParticleType PartType, typename TPhiCand, typename TAssocCands>
+  void processOneAssocSpeciesSE(TPhiCand const& phiCand, TAssocCands const& assocCands, float multiplicity)
+  {
+    if (!isCorrelationTypeActive[PartType]) {
+      return;
+    }
+
+    for (const auto& assoc : assocCands) {
+      processOneAssocPair<PartType, false>(phiCand, assoc, multiplicity);
+    }
+  }
+
+  template <typename TCollision, typename TPhiCands, typename... TAssocInputs>
+  void processPhiAssocSE(TCollision const& collision, TPhiCands const& phiCandidates, TAssocInputs const&... assocInputs)
   {
     float multiplicity = collision.centFT0M();
 
-    const std::array<std::pair<float, float>, 2> phiMassRegions = {phiConfigs.rangeMPhiSignal, phiConfigs.rangeMPhiSideband};
-
-    bool doAssocCorrelations[kAssocPartSize] = {activeCorrelationConfigs.doK0SCorrelation,
-                                                activeCorrelationConfigs.doXiCorrelation,
-                                                activeCorrelationConfigs.doPionCorrelation};
-
-    const bool applyK0sMassCut = (analysisMode == kDeltaYvsDeltaPhi) && k0sConfigs.selectK0sInSigRegion;
-    const auto& [minMassK0s, maxMassK0s] = k0sConfigs.rangeMK0sSignal.value;
-    auto isK0sValid = [&](const auto& k0s) {
-      return (!efficiencyConfigs.applyEfficiency || k0s.pt() < binspTK0S->back()) && (!applyK0sMassCut || k0s.inMassRegion(minMassK0s, maxMassK0s));
-    };
-
-    const bool applyPionNSigmaCut = (analysisMode == kDeltaYvsDeltaPhi) && pionConfigs.selectPionInSigRegion;
-    const float& pidTPCMax = pionConfigs.pidTPCMax;
-    const float& pidTOFMax = pionConfigs.pidTOFMax;
-    // const float& tofPIDThreshold = pionConfigs.tofPIDThreshold;
-
-    auto isPionValid = [&](const auto& pion) {
-      return (!efficiencyConfigs.applyEfficiency || pion.pt() < binspTPi->back()) && (!applyPionNSigmaCut || pion.inNSigmaRegion(pidTPCMax, pidTOFMax));
-    };
+    if (efficiencyConfigs.applyEfficiency && efficiencyConfigs.perPeriodEfficiency) {
+      auto bc = collision.template bc_as<aod::BCs>();
+      loadEfficiencyMaps(bc.runNumber());
+    }
 
     for (const auto& phiCand : phiCandidates) {
-      if (efficiencyConfigs.applyEfficiency && efficiencyConfigs.applyPhiEfficiency && phiCand.pt() >= binspTPhi->back())
+      if (isPhiBeyondMap(phiCand.pt())) {
+        histos.fill(HIST("outOfMap/SE/h3Phi"), multiplicity, phiCand.pt(), phiCand.y());
         continue;
-
-      // float weightPhi = computeWeight(BoundEfficiencyMap(effMapPhi, multiplicity, phiCand.pt(), phiCand.y()));
-      auto weightPhi = computeWeightAndError(BoundEfficiencyMap(effMapPhi, multiplicity, phiCand.pt(), phiCand.y()));
-
-      // histos.fill(HIST("phi/h3PhiData"), multiplicity, phiCand.pt(), phiCand.m(), weightPhi);
-      customFillHist<TH3>(HIST("phi/h3PhiData"), weightPhi, multiplicity, phiCand.pt(), phiCand.m());
-
-      auto processCorrelations = [&](auto fillK0S, auto fillPion) {
-        if (doAssocCorrelations[kK0S]) {
-          // Loop over all reduced K0S candidates
-          for (const auto& k0s : k0sReduced) {
-            if (!isK0sValid(k0s))
-              continue;
-
-            // float weightPhiK0S = computeWeight(BoundEfficiencyMap(effMapPhi, multiplicity, phiCand.pt(), phiCand.y()),
-            // BoundEfficiencyMap(effMapsAssoc[kK0S], multiplicity, k0s.pt(), k0s.y()));
-            auto weightPhiK0S = computeWeightAndError(BoundEfficiencyMap(effMapPhi, multiplicity, phiCand.pt(), phiCand.y()),
-                                                      BoundEfficiencyMap(effMapsAssoc[kK0S], multiplicity, k0s.pt(), k0s.y()));
-            fillK0S(k0s, weightPhiK0S);
-          }
-        }
-
-        if (doAssocCorrelations[kPion]) {
-          // Loop over all primary pion candidates
-          for (const auto& pionTrack : pionTracks) {
-            if (!isPionValid(pionTrack))
-              continue;
-
-            // float weightPhiPion = computeWeight(BoundEfficiencyMap(effMapPhi, multiplicity, phiCand.pt(), phiCand.y()),
-            // BoundEfficiencyMap(effMapsAssoc[kPion], multiplicity, pionTrack.pt(), pionTrack.y()));
-            auto weightPhiPion = computeWeightAndError(BoundEfficiencyMap(effMapPhi, multiplicity, phiCand.pt(), phiCand.y()),
-                                                       BoundEfficiencyMap(effMapsAssoc[kPion], multiplicity, pionTrack.pt(), pionTrack.y()));
-            fillPion(pionTrack, weightPhiPion);
-          }
-        }
-      };
-
-      if (analysisMode == kMassvsMass) {
-        auto k0sHistID = HIST("phiK0S/h6PhiK0SData");
-        auto piTPCHistID = HIST("phiPi/h6PhiPiTPCData");
-        auto piTOFHistID = HIST("phiPi/h6PhiPiTOFData");
-
-        processCorrelations(
-          //[&](const auto& k0s, float w) {
-          // histos.fill(k0sHistID, multiplicity, phiCand.pt(), k0s.pt(), phiCand.y() - k0s.y(), phiCand.m(), k0s.m(), w);
-          [&](const auto& k0s, const std::pair<float, float>& w) {
-            customFillTHn(k0sHistID, w, multiplicity, phiCand.pt(), k0s.pt(), phiCand.y() - k0s.y(), phiCand.m(), k0s.m());
-          },
-          //[&](const auto& pion, float w) {
-          // histos.fill(piTPCHistID, multiplicity, phiCand.pt(), pion.pt(), phiCand.y() - pion.y(), phiCand.m(), pion.nSigmaTPC(), w);
-          // histos.fill(piTOFHistID, multiplicity, phiCand.pt(), pion.pt(), phiCand.y() - pion.y(), phiCand.m(), pion.nSigmaTOF(), w);
-          [&](const auto& pion, const std::pair<float, float>& w) {
-            customFillTHn(piTPCHistID, w, multiplicity, phiCand.pt(), pion.pt(), phiCand.y() - pion.y(), phiCand.m(), pion.nSigmaTPC());
-            customFillTHn(piTOFHistID, w, multiplicity, phiCand.pt(), pion.pt(), phiCand.y() - pion.y(), phiCand.m(), pion.nSigmaTOF());
-          });
-      } else if (analysisMode == kDeltaYvsDeltaPhi) {
-        auto k0sHistID = std::make_tuple(HIST("phiK0S/h5PhiK0SDataSignal"), HIST("phiK0S/h5PhiK0SDataSideband"));
-        auto piHistID = std::make_tuple(HIST("phiPi/h5PhiPiDataSignal"), HIST("phiPi/h5PhiPiDataSideband"));
-
-        static_for<0, PhiMassRegionLabels.size() - 1>([&](auto i_idx) {
-          constexpr unsigned int Idx = i_idx.value;
-
-          const auto& [minMassPhi, maxMassPhi] = phiMassRegions[Idx];
-          if (!phiCand.inMassRegion(minMassPhi, maxMassPhi))
-            return;
-
-          // auto k0sHistID = HIST("phiK0S/h5PhiK0SData") + HIST(PhiMassRegionLabels[Idx]);
-          // auto piHistID = HIST("phiPi/h5PhiPiData") + HIST(PhiMassRegionLabels[Idx]);
-
-          processCorrelations(
-            //[&](const auto& k0s, float w) {
-            // histos.fill(std::get<Idx>(k0sHistID), multiplicity, phiCand.pt(), k0s.pt(), phiCand.y() - k0s.y(), getDeltaPhi(phiCand.phi(), k0s.phi()), w);
-            [&](const auto& k0s, const std::pair<float, float>& w) {
-              customFillTHn(std::get<Idx>(k0sHistID), w, multiplicity, phiCand.pt(), k0s.pt(), phiCand.y() - k0s.y(), getDeltaPhi(phiCand.phi(), k0s.phi()));
-            },
-            //[&](const auto& pion, float w) {
-            // histos.fill(std::get<Idx>(piHistID), multiplicity, phiCand.pt(), pion.pt(), phiCand.y() - pion.y(), getDeltaPhi(phiCand.phi(), pion.phi()), w);
-            [&](const auto& pion, const std::pair<float, float>& w) {
-              customFillTHn(std::get<Idx>(piHistID), w, multiplicity, phiCand.pt(), pion.pt(), phiCand.y() - pion.y(), getDeltaPhi(phiCand.phi(), pion.phi()));
-            });
-        });
       }
 
-      /*static_for<0, PhiMassRegionLabels.size() - 1>([&](auto i_idx) {
-        constexpr unsigned int Idx = i_idx.value;
+      // Checked once per candidate, before the trigger count and the pairs, so that both see the same phi candidates
+      const auto weightPhi = computeWeight(BoundEfficiencyMap(effMapPhi, multiplicity, phiCand.pt(), phiCand.y()));
+      if (!weightPhi) {
+        histos.fill(HIST("zeroEfficiency/SE/h3Phi"), multiplicity, phiCand.pt(), phiCand.y());
+        continue;
+      }
 
-        const auto& [minMassPhi, maxMassPhi] = phiMassRegions[Idx];
-        if (!phiCand.inMassRegion(minMassPhi, maxMassPhi))
-          return;
+      histos.fill(HIST("phi/h3PhiData"), multiplicity, phiCand.pt(), phiCand.m(), *weightPhi);
 
-        // Loop over all reduced K0S candidates
-        for (const auto& k0s : k0sReduced) {
-          if (k0sConfigs.selectK0sInSigRegion) {
-            const auto& [minMassK0s, maxMassK0s] = k0sConfigs.rangeMK0sSignal.value;
-            if (!k0s.inMassRegion(minMassK0s, maxMassK0s))
-              continue;
-          }
-
-          float weightPhiK0S = computeWeight(BoundEfficiencyMap(effMaps[Phi], multiplicity, phiCand.pt(), phiCand.y()),
-                                             BoundEfficiencyMap(effMaps[K0S], multiplicity, k0s.pt(), k0s.y()));
-
-          histos.fill(HIST("phiK0S/h5PhiK0SData") + HIST(PhiMassRegionLabels[Idx]), multiplicity, phiCand.pt(), k0s.pt(), phiCand.y() - k0s.y(), getDeltaPhi(phiCand.phi(), k0s.phi()), weightPhiK0S);
-        }
-
-        // Loop over all primary pion candidates
-        for (const auto& pionTrack : pionTracks) {
-          float weightPhiPion = computeWeight(BoundEfficiencyMap(effMaps[Phi], multiplicity, phiCand.pt(), phiCand.y()),
-                                              BoundEfficiencyMap(effMaps[Pion], multiplicity, pionTrack.pt(), pionTrack.y()));
-
-          histos.fill(HIST("phiPi/h5PhiPiData") + HIST(PhiMassRegionLabels[Idx]), multiplicity, phiCand.pt(), pionTrack.pt(), phiCand.y() - pionTrack.y(), getDeltaPhi(phiCand.phi(), pionTrack.phi()), weightPhiPion);
-        }
-      });*/
+      // Fold expression: elaborate the correlation for each associated particle type in the parameter pack
+      (processOneAssocSpeciesSE<TAssocInputs::Type>(phiCand, *assocInputs.candidates, multiplicity), ...);
     }
   }
 
-  // PROCESS_SWITCH(PhiStrangenessCorrelation, processPhiK0SPionSE, "Process function for Phi-K0S and Phi-Pion Deltay and Deltaphi 2D Correlations in SE", true);
-
-  void processPhiK0SPionSEDataLike(SelCollisions::iterator const& collision, aod::PhimesonCandidatesData const& phiCandidates, aod::K0sReducedCandidatesData const& k0sReduced, aod::PionTracksData const& pionTracks)
+  void processPhiAssocSEDataLike(SelCollisions::iterator const& collision,
+                                 aod::PhimesonCandidatesData const& phiCandidates,
+                                 aod::K0sReducedCandidatesData const& k0sReduced,
+                                 aod::LambdaReducedCandidatesData const& lambdaReduced,
+                                 aod::AntiLambdaReducedCandidatesData const& antilambdaReduced,
+                                 aod::XiReducedCandidatesData const& xiReduced,
+                                 aod::OmegaReducedCandidatesData const& omegaReduced,
+                                 aod::PionTracksData const& pionTracks,
+                                 aod::BCs const&)
   {
-    processPhiK0SPionSE(collision, phiCandidates, k0sReduced, pionTracks);
+    processPhiAssocSE(collision, phiCandidates,
+                      makeAssocInput<kK0S>(k0sReduced),
+                      makeAssocInput<kLambda>(lambdaReduced),
+                      makeAssocInput<kAntiLambda>(antilambdaReduced),
+                      makeAssocInput<kXi>(xiReduced),
+                      makeAssocInput<kOmega>(omegaReduced),
+                      makeAssocInput<kPion>(pionTracks));
   }
 
-  PROCESS_SWITCH(PhiStrangenessCorrelation, processPhiK0SPionSEDataLike, "Process function for Phi-K0S and Phi-Pion 2D Correlations in Data or MC w/o PDG SE", true);
+  PROCESS_SWITCH(PhiStrangeCorrelation, processPhiAssocSEDataLike, "Process function for Phi-Associated 2D Correlations in Data or MC w/o PDG SE", true);
 
-  void processPhiK0SPionSEMCWithPDG(SimCollisions::iterator const& collision, aod::PhimesonCandidatesMcReco const& phiCandidates, aod::K0sReducedCandidatesMcReco const& k0sReduced, aod::PionTracksMcReco const& pionTracks)
+  void processPhiAssocSEMCWithPDG(SimCollisions::iterator const& collision,
+                                  aod::PhimesonCandidatesMcReco const& phiCandidates,
+                                  aod::K0sReducedCandidatesMcReco const& k0sReduced,
+                                  aod::LambdaReducedCandidatesMcReco const& lambdaReduced,
+                                  aod::AntiLambdaReducedCandidatesMcReco const& antilambdaReduced,
+                                  aod::XiReducedCandidatesMcReco const& xiReduced,
+                                  aod::OmegaReducedCandidatesMcReco const& omegaReduced,
+                                  aod::PionTracksMcReco const& pionTracks,
+                                  aod::BCs const&)
   {
-    processPhiK0SPionSE(collision, phiCandidates, k0sReduced, pionTracks);
+    processPhiAssocSE(collision, phiCandidates,
+                      makeAssocInput<kK0S>(k0sReduced),
+                      makeAssocInput<kLambda>(lambdaReduced),
+                      makeAssocInput<kAntiLambda>(antilambdaReduced),
+                      makeAssocInput<kXi>(xiReduced),
+                      makeAssocInput<kOmega>(omegaReduced),
+                      makeAssocInput<kPion>(pionTracks));
   }
 
-  PROCESS_SWITCH(PhiStrangenessCorrelation, processPhiK0SPionSEMCWithPDG, "Process function for Phi-K0S and Phi-Pion 2D Correlations in MC with PDG SE", true);
+  PROCESS_SWITCH(PhiStrangeCorrelation, processPhiAssocSEMCWithPDG, "Process function for Phi-Associated 2D Correlations in MC with PDG SE", true);
 
-  template <typename TCollisions, typename TPhiCands, typename TK0SCands>
-  void processPhiK0SME(TCollisions const& collisions, TPhiCands const& phiCandidates, TK0SCands const& k0sReduced)
+  template <AssociatedParticleType PartType, typename TCollisions, typename TPhiCands, typename TAssocCands>
+  void processPhiAssocME(TCollisions const& collisions, TPhiCands const& phiCandidates, TAssocCands const& assocCands)
   {
-    const std::array<std::pair<float, float>, 2> phiMassRegions = {phiConfigs.rangeMPhiSignal, phiConfigs.rangeMPhiSideband};
+    // As in the same event: a species left out of activeCorrelationTypes has no pairs, and no efficiency map loaded,
+    // whose absence would read as an efficiency of 1
+    if (!isCorrelationTypeActive[PartType]) {
+      return;
+    }
 
-    const bool applyK0sMassCut = (analysisMode == kDeltaYvsDeltaPhi) && k0sConfigs.selectK0sInSigRegion;
-    const auto& [minMassK0s, maxMassK0s] = k0sConfigs.rangeMK0sSignal.value;
+    auto tuplePhiAssoc = std::make_tuple(phiCandidates, assocCands);
+    Pair<TCollisions, TPhiCands, TAssocCands, BinningTypeVertexCent> pairPhiAssoc{binningOnVertexAndCent, cfgNoMixedEvents, -1, collisions, tuplePhiAssoc, &cache};
 
-    auto isK0sValid = [&](const auto& k0s) {
-      return (!efficiencyConfigs.applyEfficiency || k0s.pt() < binspTK0S->back()) && (!applyK0sMassCut || k0s.inMassRegion(minMassK0s, maxMassK0s));
-    };
-
-    auto tuplePhiK0S = std::make_tuple(phiCandidates, k0sReduced);
-    Pair<TCollisions, TPhiCands, TK0SCands, BinningTypeVertexCent> pairPhiK0S{binningOnVertexAndCent, cfgNoMixedEvents, -1, collisions, tuplePhiK0S, &cache};
-
-    for (const auto& [c1, phiCands, c2, k0sRed] : pairPhiK0S) {
-
+    for (const auto& [c1, phiCands, c2, assocRed] : pairPhiAssoc) {
       float multiplicity = c1.centFT0M();
 
-      for (const auto& [phiCand, k0s] : o2::soa::combinations(o2::soa::CombinationsFullIndexPolicy(phiCands, k0sRed))) {
-        if (efficiencyConfigs.applyEfficiency && efficiencyConfigs.applyPhiEfficiency && phiCand.pt() >= binspTPhi->back())
+      if (efficiencyConfigs.applyEfficiency && efficiencyConfigs.perPeriodEfficiency) {
+        auto bc = c1.template bc_as<aod::BCs>();
+        loadEfficiencyMaps(bc.runNumber());
+      }
+
+      for (const auto& [phiCand, assoc] : o2::soa::combinations(o2::soa::CombinationsFullIndexPolicy(phiCands, assocRed))) {
+        // Not counted: the phi of c1 are those of the same event, already counted there once each
+        if (isPhiBeyondMap(phiCand.pt()) || !computeWeight(BoundEfficiencyMap(effMapPhi, multiplicity, phiCand.pt(), phiCand.y()))) {
           continue;
-        if (!isK0sValid(k0s))
-          continue;
-
-        auto processCorrelations = [&](auto fillK0S) {
-          // float weightPhiK0S = computeWeight(BoundEfficiencyMap(effMapPhi, multiplicity, phiCand.pt(), phiCand.y()),
-          // BoundEfficiencyMap(effMapsAssoc[kK0S], multiplicity, k0s.pt(), k0s.y()));
-          auto weightPhiK0S = computeWeightAndError(BoundEfficiencyMap(effMapPhi, multiplicity, phiCand.pt(), phiCand.y()),
-                                                    BoundEfficiencyMap(effMapsAssoc[kK0S], multiplicity, k0s.pt(), k0s.y()));
-          fillK0S(k0s, weightPhiK0S);
-        };
-
-        if (analysisMode == kMassvsMass) {
-          auto k0sHistID = HIST("phiK0S/h6PhiK0SDataME");
-
-          processCorrelations(
-            //[&](const auto& k0s, float w) {
-            // histos.fill(k0sHistID, multiplicity, phiCand.pt(), k0s.pt(), phiCand.y() - k0s.y(), phiCand.m(), k0s.m(), w);
-            [&](const auto& k0s, const std::pair<float, float>& w) {
-              customFillTHn(k0sHistID, w, multiplicity, phiCand.pt(), k0s.pt(), phiCand.y() - k0s.y(), phiCand.m(), k0s.m());
-            });
-        } else if (analysisMode == kDeltaYvsDeltaPhi) {
-          auto k0sHistID = std::make_tuple(HIST("phiK0S/h5PhiK0SDataMESignal"), HIST("phiK0S/h5PhiK0SDataMESideband"));
-
-          static_for<0, PhiMassRegionLabels.size() - 1>([&](auto i_idx) {
-            constexpr unsigned int Idx = i_idx.value;
-
-            const auto& [minMassPhi, maxMassPhi] = phiMassRegions[Idx];
-            if (!phiCand.inMassRegion(minMassPhi, maxMassPhi))
-              return;
-
-            processCorrelations(
-              //[&](const auto& k0s, float w) {
-              // histos.fill(std::get<Idx>(k0sHistID), multiplicity, phiCand.pt(), k0s.pt(), phiCand.y() - k0s.y(), getDeltaPhi(phiCand.phi(), k0s.phi()), w);
-              [&](const auto& k0s, const std::pair<float, float>& w) {
-                customFillTHn(std::get<Idx>(k0sHistID), w, multiplicity, phiCand.pt(), k0s.pt(), phiCand.y() - k0s.y(), getDeltaPhi(phiCand.phi(), k0s.phi()));
-              });
-          });
         }
 
-        /*static_for<0, PhiMassRegionLabels.size() - 1>([&](auto i_idx) {
-          constexpr unsigned int Idx = i_idx.value;
-
-          const auto& [minMassPhi, maxMassPhi] = phiMassRegions[Idx];
-          if (!phiCand.inMassRegion(minMassPhi, maxMassPhi))
-            return;
-
-          if (k0sConfigs.selectK0sInSigRegion) {
-            const auto& [minMassK0s, maxMassK0s] = k0sConfigs.rangeMK0sSignal.value;
-            if (!k0s.inMassRegion(minMassK0s, maxMassK0s))
-              return;
-          }
-
-          float weightPhiK0S = computeWeight(BoundEfficiencyMap(effMaps[Phi], multiplicity, phiCand.pt(), phiCand.y()),
-                                             BoundEfficiencyMap(effMaps[K0S], multiplicity, k0s.pt(), k0s.y()));
-
-          histos.fill(HIST("phiK0S/h5PhiK0SDataME") + HIST(PhiMassRegionLabels[Idx]), multiplicity, phiCand.pt(), k0s.pt(), phiCand.y() - k0s.y(), getDeltaPhi(phiCand.phi(), k0s.phi()), weightPhiK0S);
-        });*/
+        processOneAssocPair<PartType, true>(phiCand, assoc, multiplicity);
       }
     }
   }
 
-  // PROCESS_SWITCH(PhiStrangenessCorrelation, processPhiK0SME, "Process function for Phi-K0S and Deltay and Deltaphi 2D Correlations in Data ME", false);
+#define DO_PROCESS_SWITCH(CLASS, FUNC_NAME, DESC) \
+  PROCESS_SWITCH(CLASS, FUNC_NAME, DESC, true)
 
-  void processPhiK0SMEDataLike(SelCollisions const& collisions, aod::PhimesonCandidatesData const& phiCandidates, aod::K0sReducedCandidatesData const& k0sReduced)
+#define DEFINE_ME_PROCESSES(PART_NAME, PART_ENUM, TABLE_DATA, TABLE_MC)                                                     \
+  void processPhi##PART_NAME##MEDataLike(SelCollisions const& collisions,                                                   \
+                                         aod::PhimesonCandidatesData const& phiCandidates,                                  \
+                                         TABLE_DATA const& assocReduced,                                                    \
+                                         aod::BCs const&)                                                                   \
+  {                                                                                                                         \
+    processPhiAssocME<PART_ENUM>(collisions, phiCandidates, assocReduced);                                                  \
+  }                                                                                                                         \
+                                                                                                                            \
+  DO_PROCESS_SWITCH(PhiStrangeCorrelation, processPhi##PART_NAME##MEDataLike, "Phi-" #PART_NAME " ME Data  or MC w/o PDG"); \
+                                                                                                                            \
+  void processPhi##PART_NAME##MEMCWithPDG(SimCollisions const& collisions,                                                  \
+                                          aod::PhimesonCandidatesMcReco const& phiCandidates,                               \
+                                          TABLE_MC const& assocReduced,                                                     \
+                                          aod::BCs const&)                                                                  \
+  {                                                                                                                         \
+    processPhiAssocME<PART_ENUM>(collisions, phiCandidates, assocReduced);                                                  \
+  }                                                                                                                         \
+                                                                                                                            \
+  DO_PROCESS_SWITCH(PhiStrangeCorrelation, processPhi##PART_NAME##MEMCWithPDG, "Phi-" #PART_NAME " ME MC w/ PDG");
+
+  DEFINE_ME_PROCESSES(K0S, kK0S, aod::K0sReducedCandidatesData, aod::K0sReducedCandidatesMcReco)
+  DEFINE_ME_PROCESSES(Lambda, kLambda, aod::LambdaReducedCandidatesData, aod::LambdaReducedCandidatesMcReco)
+  DEFINE_ME_PROCESSES(AntiLambda, kAntiLambda, aod::AntiLambdaReducedCandidatesData, aod::AntiLambdaReducedCandidatesMcReco)
+  DEFINE_ME_PROCESSES(Xi, kXi, aod::XiReducedCandidatesData, aod::XiReducedCandidatesMcReco)
+  DEFINE_ME_PROCESSES(Omega, kOmega, aod::OmegaReducedCandidatesData, aod::OmegaReducedCandidatesMcReco)
+  DEFINE_ME_PROCESSES(Pion, kPion, aod::PionTracksData, aod::PionTracksMcReco)
+#undef DEFINE_ME_PROCESSES
+#undef DO_PROCESS_SWITCH
+
+  void processParticleEfficiency(MCCollisions const& mcCollisions,
+                                 SimCollisions const& collisions,
+                                 aod::PhimesonCandidatesMcReco const& phiCandidates,
+                                 aod::K0sReducedCandidatesMcReco const& k0sReduced,
+                                 aod::LambdaReducedCandidatesMcReco const& lambdaReduced,
+                                 aod::AntiLambdaReducedCandidatesMcReco const& antilambdaReduced,
+                                 aod::XiReducedCandidatesMcReco const& xiReduced,
+                                 aod::OmegaReducedCandidatesMcReco const& omegaReduced,
+                                 aod::PionTracksMcReco const& pionTracks, aod::McParticles const& mcParticles)
   {
-    processPhiK0SME(collisions, phiCandidates, k0sReduced);
-  }
-
-  PROCESS_SWITCH(PhiStrangenessCorrelation, processPhiK0SMEDataLike, "Process function for Phi-K0S 2D Correlations in Data or MC w/o PDG ME", true);
-
-  void processPhiK0SMEMCWithPDG(SimCollisions const& collisions, aod::PhimesonCandidatesMcReco const& phiCandidates, aod::K0sReducedCandidatesMcReco const& k0sReduced)
-  {
-    processPhiK0SME(collisions, phiCandidates, k0sReduced);
-  }
-
-  PROCESS_SWITCH(PhiStrangenessCorrelation, processPhiK0SMEMCWithPDG, "Process function for Phi-K0S 2D Correlations in MC with PDG ME", true);
-
-  template <typename TCollisions, typename TPhiCands, typename TPionCands>
-  void processPhiPionME(TCollisions const& collisions, TPhiCands const& phiCandidates, TPionCands const& pionTracks)
-  {
-    const std::array<std::pair<float, float>, 2> phiMassRegions = {phiConfigs.rangeMPhiSignal, phiConfigs.rangeMPhiSideband};
-
-    const bool applyPionNSigmaCut = (analysisMode == kDeltaYvsDeltaPhi) && pionConfigs.selectPionInSigRegion;
-    const float& pidTPCMax = pionConfigs.pidTPCMax;
-    const float& pidTOFMax = pionConfigs.pidTOFMax;
-    // const float& tofPIDThreshold = pionConfigs.tofPIDThreshold;
-
-    auto isPionValid = [&](const auto& pion) {
-      return (!efficiencyConfigs.applyEfficiency || pion.pt() < binspTPi->back()) && (!applyPionNSigmaCut || pion.inNSigmaRegion(pidTPCMax, pidTOFMax));
-    };
-
-    auto tuplePhiPion = std::make_tuple(phiCandidates, pionTracks);
-    Pair<TCollisions, TPhiCands, TPionCands, BinningTypeVertexCent> pairPhiPion{binningOnVertexAndCent, cfgNoMixedEvents, -1, collisions, tuplePhiPion, &cache};
-
-    for (const auto& [c1, phiCands, c2, piTracks] : pairPhiPion) {
-
-      float multiplicity = c1.centFT0M();
-
-      for (const auto& [phiCand, piTrack] : o2::soa::combinations(o2::soa::CombinationsFullIndexPolicy(phiCands, piTracks))) {
-        if (efficiencyConfigs.applyEfficiency && efficiencyConfigs.applyPhiEfficiency && phiCand.pt() >= binspTPhi->back())
-          continue;
-        if (!isPionValid(piTrack))
-          continue;
-
-        auto processCorrelations = [&](auto fillPion) {
-          // float weightPhiPion = computeWeight(BoundEfficiencyMap(effMapPhi, multiplicity, phiCand.pt(), phiCand.y()),
-          // BoundEfficiencyMap(effMapsAssoc[kPion], multiplicity, piTrack.pt(), piTrack.y()));
-          auto weightPhiPion = computeWeightAndError(BoundEfficiencyMap(effMapPhi, multiplicity, phiCand.pt(), phiCand.y()),
-                                                     BoundEfficiencyMap(effMapsAssoc[kPion], multiplicity, piTrack.pt(), piTrack.y()));
-          fillPion(piTrack, weightPhiPion);
-        };
-
-        if (analysisMode == kMassvsMass) {
-          auto piTPCHistID = HIST("phiPi/h6PhiPiTPCDataME");
-          auto piTOFHistID = HIST("phiPi/h6PhiPiTOFDataME");
-
-          processCorrelations(
-            //[&](const auto& pion, float w) {
-            // histos.fill(piTPCHistID, multiplicity, phiCand.pt(), pion.pt(), phiCand.y() - pion.y(), phiCand.m(), pion.nSigmaTPC(), w);
-            // histos.fill(piTOFHistID, multiplicity, phiCand.pt(), pion.pt(), phiCand.y() - pion.y(), phiCand.m(), pion.nSigmaTOF(), w);
-            [&](const auto& pion, const std::pair<float, float>& w) {
-              customFillTHn(piTPCHistID, w, multiplicity, phiCand.pt(), pion.pt(), phiCand.y() - pion.y(), phiCand.m(), pion.nSigmaTPC());
-              customFillTHn(piTOFHistID, w, multiplicity, phiCand.pt(), pion.pt(), phiCand.y() - pion.y(), phiCand.m(), pion.nSigmaTOF());
-            });
-        } else if (analysisMode == kDeltaYvsDeltaPhi) {
-          auto piHistID = std::make_tuple(HIST("phiPi/h5PhiPiDataMESignal"), HIST("phiPi/h5PhiPiDataMESideband"));
-
-          static_for<0, PhiMassRegionLabels.size() - 1>([&](auto i_idx) {
-            constexpr unsigned int Idx = i_idx.value;
-
-            const auto& [minMassPhi, maxMassPhi] = phiMassRegions[Idx];
-            if (!phiCand.inMassRegion(minMassPhi, maxMassPhi))
-              return;
-
-            processCorrelations(
-              //[&](const auto& pion, float w) {
-              // histos.fill(std::get<Idx>(piHistID), multiplicity, phiCand.pt(), pion.pt(), phiCand.y() - pion.y(), getDeltaPhi(phiCand.phi(), pion.phi()), w);
-              [&](const auto& pion, const std::pair<float, float>& w) {
-                customFillTHn(std::get<Idx>(piHistID), w, multiplicity, phiCand.pt(), pion.pt(), phiCand.y() - pion.y(), getDeltaPhi(phiCand.phi(), pion.phi()));
-              });
-          });
-        }
-
-        /*static_for<0, PhiMassRegionLabels.size() - 1>([&](auto i_idx) {
-          constexpr unsigned int Idx = i_idx.value;
-
-          const auto& [minMassPhi, maxMassPhi] = phiMassRegions[Idx];
-          if (!phiCand.inMassRegion(minMassPhi, maxMassPhi))
-            return;
-
-          float weightPhiPion = computeWeight(BoundEfficiencyMap(effMaps[Phi], multiplicity, phiCand.pt(), phiCand.y()),
-                                              BoundEfficiencyMap(effMaps[Pion], multiplicity, piTrack.pt(), piTrack.y()));
-
-          histos.fill(HIST("phiPi/h5PhiPiDataME") + HIST(PhiMassRegionLabels[Idx]), multiplicity, phiCand.pt(), piTrack.pt(), phiCand.y() - piTrack.y(), getDeltaPhi(phiCand.phi(), piTrack.phi()), weightPhiPion);
-        });*/
-      }
-    }
-  }
-
-  // PROCESS_SWITCH(PhiStrangenessCorrelation, processPhiPionME, "Process function for Phi-Pion Deltay and Deltaphi 2D Correlations in Data ME", false);
-
-  void processPhiPionMEDataLike(SelCollisions const& collisions, aod::PhimesonCandidatesData const& phiCandidates, aod::PionTracksData const& pionTracks)
-  {
-    processPhiPionME(collisions, phiCandidates, pionTracks);
-  }
-
-  PROCESS_SWITCH(PhiStrangenessCorrelation, processPhiPionMEDataLike, "Process function for Phi-Pion 2D Correlations in Data or MC w/o PDG ME", true);
-
-  void processPhiPionMEMCWithPDG(SimCollisions const& collisions, aod::PhimesonCandidatesMcReco const& phiCandidates, aod::PionTracksMcReco const& pionTracks)
-  {
-    processPhiPionME(collisions, phiCandidates, pionTracks);
-  }
-
-  PROCESS_SWITCH(PhiStrangenessCorrelation, processPhiPionMEMCWithPDG, "Process function for Phi-Pion 2D Correlations in MC with PDG ME", true);
-
-  void processParticleEfficiency(MCCollisions const& mcCollisions, SimCollisions const& collisions, aod::PhimesonCandidatesMcReco const& phiCandidates, aod::K0sReducedCandidatesMcReco const& k0sReduced, aod::PionTracksMcReco const& pionTracks, aod::McParticles const& mcParticles)
-  {
-    const bool applyK0sMassCut = (analysisMode == kDeltaYvsDeltaPhi) && k0sConfigs.selectK0sInSigRegion;
-    const auto& [minMassK0s, maxMassK0s] = k0sConfigs.rangeMK0sSignal.value;
-    auto isK0sValid = [&](const auto& k0s) {
-      return !applyK0sMassCut || k0s.inMassRegion(minMassK0s, maxMassK0s);
-    };
-
-    const bool applyPionNSigmaCut = (analysisMode == kDeltaYvsDeltaPhi) && pionConfigs.selectPionInSigRegion;
-    const float& pidTPCMax = pionConfigs.pidTPCMax;
-    const float& pidTOFMax = pionConfigs.pidTOFMax;
-    // const float& tofPIDThreshold = pionConfigs.tofPIDThreshold;
-
-    auto isPionValid = [&](const auto& pion) {
-      return !applyPionNSigmaCut || pion.inNSigmaRegion(pidTPCMax, pidTOFMax);
-    };
-
     std::unordered_map<int, std::vector<int>> collsGrouped;
     collsGrouped.reserve(mcCollisions.size());
 
     for (const auto& collision : collisions) {
-      if (!collision.has_mcCollision())
+      if (!collision.has_mcCollision()) {
         continue;
+      }
       const auto& mcCollision = collision.mcCollision_as<MCCollisions>();
       collsGrouped[mcCollision.globalIndex()].push_back(collision.globalIndex());
     }
@@ -936,22 +1001,28 @@ struct PhiStrangenessCorrelation {
             }
           }
 
-          const auto k0sThisColl = k0sReduced.sliceBy(preslices.k0sMcRecoPerCollision, collision.globalIndex());
-          const auto pionTracksThisColl = pionTracks.sliceBy(preslices.pionTrackMcRecoPerCollision, collision.globalIndex());
+          auto fillRecoAssocSpecies = [&]<typename TAssocInputs>(TAssocInputs const& assocCands, auto histoKey) {
+            if (!isCorrelationTypeActive[TAssocInputs::Type]) {
+              return;
+            }
 
-          for (const auto& k0s : k0sThisColl) {
-            if (!isK0sValid(k0s))
-              continue;
+            const auto assocThisColl = assocCands.candidates->sliceBy(getPreslice<TAssocInputs::Type>(), collision.globalIndex());
 
-            histos.fill(HIST("k0s/h4K0SMCReco"), collision.posZ(), mcCollision.centFT0M(), k0s.pt(), k0s.y());
-          }
+            for (const auto& assoc : assocThisColl) {
+              if (!isAssocValid<TAssocInputs::Type>(assoc)) {
+                continue;
+              }
 
-          for (const auto& pionTrack : pionTracksThisColl) {
-            if (!isPionValid(pionTrack))
-              continue;
+              histos.fill(histoKey, collision.posZ(), mcCollision.centFT0M(), assoc.pt(), assoc.y());
+            }
+          }; // NOLINT(readability/braces)
 
-            histos.fill(HIST("pi/h4PiMCReco"), collision.posZ(), mcCollision.centFT0M(), pionTrack.pt(), pionTrack.y());
-          }
+          fillRecoAssocSpecies(makeAssocInput<kK0S>(k0sReduced), HIST("k0s/h4K0SMCReco"));
+          fillRecoAssocSpecies(makeAssocInput<kLambda>(lambdaReduced), HIST("lambda/h4LambdaMCReco"));
+          fillRecoAssocSpecies(makeAssocInput<kAntiLambda>(antilambdaReduced), HIST("antilambda/h4AntiLambdaMCReco"));
+          fillRecoAssocSpecies(makeAssocInput<kXi>(xiReduced), HIST("xi/h4XiMCReco"));
+          fillRecoAssocSpecies(makeAssocInput<kOmega>(omegaReduced), HIST("omega/h4OmegaMCReco"));
+          fillRecoAssocSpecies(makeAssocInput<kPion>(pionTracks), HIST("pi/h4PiMCReco"));
 
           numberAssocColls++;
         }
@@ -962,7 +1033,6 @@ struct PhiStrangenessCorrelation {
       const bool hasAssoc = (numberAssocColls > 0);
       const float zVtxRef = hasAssoc ? zVtxs[0] : 0.0f;
 
-      //////TOBECHANGED//////
       if (hasAssoc) {
         if (zVtxs.size() > 1) {
           for (size_t i = 1; i < zVtxs.size(); ++i) {
@@ -973,36 +1043,54 @@ struct PhiStrangenessCorrelation {
         histos.fill(HIST("event/hGenMCAssocRecoMultiplicityPercent"), mcCollision.centFT0M());
         histos.fill(HIST("event/h2GenMCAssocRecoVertexZvsMult"), zVtxRef, mcCollision.centFT0M());
       }
-      ///////////////////////
 
       const auto mcParticlesThisMcColl = mcParticles.sliceBy(preslices.mcPartPerMcCollision, mcCollision.globalIndex());
 
-      auto inYAcceptance = [&](const auto& mcParticle) {
-        return std::abs(mcParticle.y()) <= yConfigs.cfgYAcceptance;
-      };
-
-      auto fillGenHistos = [&](auto h3Key, auto h4Key, const auto& mcParticle) {
-        histos.fill(h3Key, mcCollision.centFT0M(), mcParticle.pt(), mcParticle.y());
-        if (hasAssoc)
-          histos.fill(h4Key, zVtxRef, mcCollision.centFT0M(), mcParticle.pt(), mcParticle.y());
-      };
-
-      for (const auto& mcParticle : mcParticlesThisMcColl /*| std::views::filter(inYAcceptance)*/) {
-        if (!inYAcceptance(mcParticle))
+      for (const auto& mcParticle : mcParticlesThisMcColl) {
+        if (std::abs(mcParticle.y()) > yConfigs.cfgYAcceptance) {
           continue;
+        }
+
+        auto fillGenHistos = [&](auto h3Key, auto h4Key) {
+          histos.fill(h3Key, mcCollision.centFT0M(), mcParticle.pt(), mcParticle.y());
+          if (hasAssoc) {
+            histos.fill(h4Key, zVtxRef, mcCollision.centFT0M(), mcParticle.pt(), mcParticle.y());
+          }
+        };
+
+        auto fillGenAssocSpecies = [&]<AssociatedParticleType PartType>(auto h3Key, auto h4Key) {
+          if (!isCorrelationTypeActive[PartType] || !isGenSpeciesValid<PartType>(mcParticle, false)) {
+            return;
+          }
+
+          fillGenHistos(h3Key, h4Key);
+        }; // NOLINT(readability/braces)
 
         switch (std::abs(mcParticle.pdgCode())) {
           case o2::constants::physics::Pdg::kPhi:
-            if (eventSelectionType == 0 && mcParticle.pt() >= minPtMcGenConfigs.minPhiPt)
-              fillGenHistos(HIST("phi/h3PhiMCGen"), HIST("phi/h4PhiMCGenAssocReco"), mcParticle);
+            if (eventSelectionType == 0 && mcParticle.pt() >= minPtMcGenConfigs.minPtPhi &&
+                (!phiEfficiencyKKOnly || RecoDecay::isMatchedMCGen(mcParticles, mcParticle, o2::constants::physics::Pdg::kPhi, std::array{-PDG_t::kKPlus, +PDG_t::kKPlus}))) {
+              fillGenHistos(HIST("phi/h3PhiMCGen"), HIST("phi/h4PhiMCGenAssocReco"));
+            }
             break;
-          case PDG_t::kK0Short:
-            if (mcParticle.isPhysicalPrimary() && mcParticle.pt() >= minPtMcGenConfigs.v0SettingMinPt)
-              fillGenHistos(HIST("k0s/h3K0SMCGen"), HIST("k0s/h4K0SMCGenAssocReco"), mcParticle);
+          case getPdgCode<kK0S>():
+            fillGenAssocSpecies.template operator()<kK0S>(HIST("k0s/h3K0SMCGen"), HIST("k0s/h4K0SMCGenAssocReco"));
             break;
-          case PDG_t::kPiPlus:
-            if (mcParticle.isPhysicalPrimary() && mcParticle.pt() >= minPtMcGenConfigs.cMinPionPtcut)
-              fillGenHistos(HIST("pi/h3PiMCGen"), HIST("pi/h4PiMCGenAssocReco"), mcParticle);
+          case getPdgCode<kLambda>(): // the switch is on |PDG|: the sign tells Lambda from AntiLambda
+            if (mcParticle.pdgCode() == getPdgCode<kLambda>()) {
+              fillGenAssocSpecies.template operator()<kLambda>(HIST("lambda/h3LambdaMCGen"), HIST("lambda/h4LambdaMCGenAssocReco"));
+            } else {
+              fillGenAssocSpecies.template operator()<kAntiLambda>(HIST("antilambda/h3AntiLambdaMCGen"), HIST("antilambda/h4AntiLambdaMCGenAssocReco"));
+            }
+            break;
+          case getPdgCode<kXi>():
+            fillGenAssocSpecies.template operator()<kXi>(HIST("xi/h3XiMCGen"), HIST("xi/h4XiMCGenAssocReco"));
+            break;
+          case getPdgCode<kOmega>():
+            fillGenAssocSpecies.template operator()<kOmega>(HIST("omega/h3OmegaMCGen"), HIST("omega/h4OmegaMCGenAssocReco"));
+            break;
+          case getPdgCode<kPion>():
+            fillGenAssocSpecies.template operator()<kPion>(HIST("pi/h3PiMCGen"), HIST("pi/h4PiMCGenAssocReco"));
             break;
           default:
             break;
@@ -1011,187 +1099,87 @@ struct PhiStrangenessCorrelation {
     }
   }
 
-  PROCESS_SWITCH(PhiStrangenessCorrelation, processParticleEfficiency, "Process function for Efficiency Computation for Particles of Interest", false);
-
-  /*void processMCGenClosureSE(MCCollisions::iterator const& mcCollision, aod::McParticles const& mcParticles)
-  {
-    float multiplicity = mcCollision.centFT0M();
-
-    std::vector<int64_t> phiIndices;
-    std::vector<int64_t> k0sIndices;
-    std::vector<int64_t> pionIndices;
-    std::vector<std::vector<int64_t>> assocIndices;
-
-    auto inYAcceptance = [&](const auto& mcParticle) {
-      return std::abs(mcParticle.y()) <= yConfigs.cfgYAcceptance;
-    };
-
-    for (const auto& mcParticle : mcParticles) {
-      if (!inYAcceptance(mcParticle))
-        continue;
-
-      switch (std::abs(mcParticle.pdgCode())) {
-        case o2::constants::physics::Pdg::kPhi:
-          if (eventSelectionType == 0 && mcParticle.pt() >= minPtMcGenConfigs.minPhiPt)
-            phiIndices.push_back(mcParticle.globalIndex());
-          break;
-        case PDG_t::kK0Short:
-          if (mcParticle.isPhysicalPrimary() && mcParticle.pt() >= minPtMcGenConfigs.v0SettingMinPt)
-            k0sIndices.push_back(mcParticle.globalIndex());
-          break;
-        case PDG_t::kPiPlus:
-          if (mcParticle.isPhysicalPrimary() && mcParticle.pt() >= minPtMcGenConfigs.cMinPionPtcut)
-            pionIndices.push_back(mcParticle.globalIndex());
-          break;
-        default:
-          break;
-      }
-    }
-
-    assocIndices.push_back(k0sIndices);
-    assocIndices.push_back(pionIndices);
-
-    for (std::size_t iTrigg{0}; iTrigg < phiIndices.size(); ++iTrigg) {
-      auto& phiParticle = mcParticles.rawIteratorAt(phiIndices[iTrigg]);
-
-      static_for<0, assocIndices.size() - 1>([&](auto i_idx) {
-        constexpr unsigned int Idx = i_idx.value;
-
-        for (std::size_t iAssoc{0}; iAssoc < assocIndices[Idx].size(); ++iAssoc) {
-          auto& assocParticle = mcParticles.rawIteratorAt(assocIndices[Idx][iAssoc]);
-
-          histos.fill(HIST("mcGenClosure/h5Phi") + HIST(AssocParticleLabels[Idx]) + HIST("ClosureGenSE"), multiplicity, phiParticle.pt(), assocParticle.pt(), phiParticle.y() - assocParticle.y(), getDeltaPhi(phiParticle.phi(), assocParticle.phi()));
-        }
-      });
-    }
-  }
-
-  PROCESS_SWITCH(PhiStrangenessCorrelation, processMCGenClosureSE, "Process function for MC Gen Closure Test in SE", false);
-
-  void processMCGenClosureME(MCCollisions::iterator const& mcCollision, aod::McParticles const& mcParticles)
-  {
-    float multiplicity = mcCollision.centFT0M();
-
-    std::vector<MiniParticle> phiParticles;
-    std::vector<MiniParticle> k0sParticles;
-    std::vector<MiniParticle> pionParticles;
-
-    auto inYAcceptance = [&](const auto& mcParticle) {
-      return std::abs(mcParticle.y()) <= yConfigs.cfgYAcceptance;
-    };
-
-    for (const auto& mcParticle : mcParticles) {
-      if (!inYAcceptance(mcParticle))
-        continue;
-
-      switch (std::abs(mcParticle.pdgCode())) {
-        case o2::constants::physics::Pdg::kPhi:
-          if (eventSelectionType == 0 && mcParticle.pt() >= minPtMcGenConfigs.minPhiPt)
-            phiParticles.emplace_back(mcParticle.pt(), mcParticle.y(), mcParticle.phi());
-          break;
-        case PDG_t::kK0Short:
-          if (mcParticle.isPhysicalPrimary() && mcParticle.pt() >= minPtMcGenConfigs.v0SettingMinPt)
-            k0sParticles.emplace_back(mcParticle.pt(), mcParticle.y(), mcParticle.phi());
-          break;
-        case PDG_t::kPiPlus:
-          if (mcParticle.isPhysicalPrimary() && mcParticle.pt() >= minPtMcGenConfigs.cMinPionPtcut)
-            pionParticles.emplace_back(mcParticle.pt(), mcParticle.y(), mcParticle.phi());
-          break;
-        default:
-          break;
-      }
-    }
-
-    if (phiParticles.empty() && k0sParticles.empty() && pionParticles.empty())
-      return;
-
-    int multBin = getCentBin(multiplicity);
-
-    // Loop over past events in the same multiplicity bin and fill histograms with all combinations of current phi particles and past K0S and pion particles
-    for (const auto& pastEvent : eventBuffer[multBin]) {
-      for (const auto& phiParticle : phiParticles) {
-        for (const auto& k0sParticle : pastEvent.k0sParticles) {
-          histos.fill(HIST("mcGenClosure/h5PhiK0SClosureGenME"), multiplicity, phiParticle.pt, k0sParticle.pt, phiParticle.y - k0sParticle.y, getDeltaPhi(phiParticle.phi, k0sParticle.phi));
-        }
-        for (const auto& pionParticle : pastEvent.pionParticles) {
-          histos.fill(HIST("mcGenClosure/h5PhiPiClosureGenME"), multiplicity, phiParticle.pt, pionParticle.pt, phiParticle.y - pionParticle.y, getDeltaPhi(phiParticle.phi, pionParticle.phi));
-        }
-      }
-    }
-
-    // Add current event to buffer
-    MiniEvent currentEvent;
-    currentEvent.multiplicity = multiplicity;
-    currentEvent.phiParticles = std::move(phiParticles);
-    currentEvent.k0sParticles = std::move(k0sParticles);
-    currentEvent.pionParticles = std::move(pionParticles);
-
-    eventBuffer[multBin].push_front(std::move(currentEvent));
-    if (eventBuffer[multBin].size() > static_cast<std::size_t>(cfgNoMixedEvents.value))
-      eventBuffer[multBin].pop_back();
-  }
-
-  PROCESS_SWITCH(PhiStrangenessCorrelation, processMCGenClosureME, "Process function for MC Gen Closure Test in ME", false);*/
+  PROCESS_SWITCH(PhiStrangeCorrelation, processParticleEfficiency, "Process function for Efficiency Computation for Particles of Interest", false);
 
   void processMCGenClosure(MCCollisions::iterator const& mcCollision, aod::McParticles const& mcParticles)
   {
     float multiplicity = mcCollision.centFT0M();
 
     std::vector<MiniParticle> phiParticles;
-    std::vector<MiniParticle> k0sParticles;
-    std::vector<MiniParticle> xiParticles;
-    std::vector<MiniParticle> pionParticles;
-
-    auto inYAcceptance = [&](const auto& mcParticle) {
-      return std::abs(mcParticle.y()) <= yConfigs.cfgYAcceptance;
-    };
+    std::array<std::vector<MiniParticle>, kAssocPartSize> assocParticles;
 
     // Preliminary loop to fill vectors of particles of interest for the current event, applying pt and y cuts
     for (const auto& mcParticle : mcParticles) {
-      if (!inYAcceptance(mcParticle))
+      if (std::abs(mcParticle.y()) > yConfigs.cfgYAcceptance) {
         continue;
+      }
+
+      auto fillPartCollection = [&]<AssociatedParticleType PartType>() {
+        if (isCorrelationTypeActive[PartType] && isGenSpeciesValid<PartType>(mcParticle, minPtMcGenConfigs.bypassPtCut.value)) {
+          assocParticles[PartType].emplace_back(mcParticle.pt(), mcParticle.y(), mcParticle.phi());
+        }
+      }; // NOLINT(readability/braces)
 
       switch (std::abs(mcParticle.pdgCode())) {
         case o2::constants::physics::Pdg::kPhi:
-          if (eventSelectionType == 0 && (minPtMcGenConfigs.bypassPtCut || mcParticle.pt() >= minPtMcGenConfigs.minPhiPt))
+          // Only phi -> K+K-, the trigger of data: a phi in another channel would be correlated with its own daughters
+          // (the K0S of K0S K0L, the pions of pi+pi-pi0), pairs data do not have
+          if ((minPtMcGenConfigs.bypassPtCut || mcParticle.pt() >= minPtMcGenConfigs.minPtPhi) &&
+              RecoDecay::isMatchedMCGen(mcParticles, mcParticle, o2::constants::physics::Pdg::kPhi, std::array{-PDG_t::kKPlus, +PDG_t::kKPlus})) {
             phiParticles.emplace_back(mcParticle.pt(), mcParticle.y(), mcParticle.phi());
+          }
           break;
-        case PDG_t::kK0Short:
-          if (mcParticle.isPhysicalPrimary() && (minPtMcGenConfigs.bypassPtCut || mcParticle.pt() >= minPtMcGenConfigs.v0SettingMinPt))
-            k0sParticles.emplace_back(mcParticle.pt(), mcParticle.y(), mcParticle.phi());
+        case getPdgCode<kK0S>():
+          fillPartCollection.template operator()<kK0S>();
           break;
-        case PDG_t::kPiPlus:
-          if (mcParticle.isPhysicalPrimary() && (minPtMcGenConfigs.bypassPtCut || mcParticle.pt() >= minPtMcGenConfigs.cMinPionPtcut))
-            pionParticles.emplace_back(mcParticle.pt(), mcParticle.y(), mcParticle.phi());
+        case getPdgCode<kLambda>(): // the switch is on |PDG|: the sign tells Lambda from AntiLambda
+          if (mcParticle.pdgCode() == getPdgCode<kLambda>()) {
+            fillPartCollection.template operator()<kLambda>();
+          } else {
+            fillPartCollection.template operator()<kAntiLambda>();
+          }
+          break;
+        case getPdgCode<kXi>():
+          fillPartCollection.template operator()<kXi>();
+          break;
+        case getPdgCode<kOmega>():
+          fillPartCollection.template operator()<kOmega>();
+          break;
+        case getPdgCode<kPion>():
+          fillPartCollection.template operator()<kPion>();
           break;
         default:
           break;
       }
     }
 
-    if (phiParticles.empty() && k0sParticles.empty() && pionParticles.empty())
+    bool hasAnyAssoc = false;
+    for (size_t i = 0; i < kAssocPartSize; ++i) {
+      if (!assocParticles[i].empty()) {
+        hasAnyAssoc = true;
+      }
+    }
+
+    if (phiParticles.empty() && !hasAnyAssoc) {
       return;
+    }
 
     int multBin = getCentBin(multiplicity);
-    if (multBin < 0)
+    if (multBin < 0) {
       return;
-
-    bool doAssocCorrelations[kAssocPartSize] = {activeCorrelationConfigs.doK0SCorrelation,
-                                                activeCorrelationConfigs.doXiCorrelation,
-                                                activeCorrelationConfigs.doPionCorrelation};
+    }
 
     // Same Event Correlations
-    std::vector<MiniParticle>* currentAssocParticles[] = {&k0sParticles, &xiParticles, &pionParticles};
-
     for (const auto& phiParticle : phiParticles) {
       histos.fill(HIST("phi/h3PhiMCClosureGen"), multiplicity, phiParticle.pt, phiParticle.y);
 
       static_for<0, AssocParticleLabels.size() - 1>([&](auto i_idx) {
         constexpr unsigned int Idx = i_idx.value;
-        if (!doAssocCorrelations[Idx])
+        if (!isCorrelationTypeActive[Idx]) {
           return;
+        }
 
-        for (const auto& assocParticle : *(currentAssocParticles[Idx])) {
+        for (const auto& assocParticle : assocParticles[Idx]) {
           histos.fill(HIST("phi") + HIST(AssocParticleLabels[Idx]) + HIST("/h5Phi") + HIST(AssocParticleLabels[Idx]) + HIST("ClosureMCGen"),
                       multiplicity, phiParticle.pt, assocParticle.pt,
                       phiParticle.y - assocParticle.y,
@@ -1201,17 +1189,16 @@ struct PhiStrangenessCorrelation {
     }
 
     // Mixed Event Correlations
+    // Loop over past events in the same multiplicity bin and fill histograms with all combinations of current phi particles and past associated particles
     for (const auto& pastEvent : eventBuffer[multBin]) {
-      const std::vector<MiniParticle>* pastAssocParticles[] = {&pastEvent.k0sParticles, &pastEvent.xiParticles, &pastEvent.pionParticles};
-
-      // Loop over past events in the same multiplicity bin and fill histograms with all combinations of current phi particles and past associated particles
       for (const auto& phiParticle : phiParticles) {
         static_for<0, AssocParticleLabels.size() - 1>([&](auto i_idx) {
           constexpr unsigned int Idx = i_idx.value;
-          if (!doAssocCorrelations[Idx])
+          if (!isCorrelationTypeActive[Idx]) {
             return;
+          }
 
-          for (const auto& assocParticle : *(pastAssocParticles[Idx])) {
+          for (const auto& assocParticle : pastEvent.assocParticles[Idx]) {
             histos.fill(HIST("phi") + HIST(AssocParticleLabels[Idx]) + HIST("/h5Phi") + HIST(AssocParticleLabels[Idx]) + HIST("ClosureMCGenME"),
                         multiplicity, phiParticle.pt, assocParticle.pt,
                         phiParticle.y - assocParticle.y,
@@ -1224,19 +1211,18 @@ struct PhiStrangenessCorrelation {
     MiniEvent currentEvent;
     currentEvent.multiplicity = multiplicity;
     currentEvent.phiParticles = std::move(phiParticles);
-    currentEvent.k0sParticles = std::move(k0sParticles);
-    currentEvent.xiParticles = std::move(xiParticles);
-    currentEvent.pionParticles = std::move(pionParticles);
+    currentEvent.assocParticles = std::move(assocParticles);
 
     eventBuffer[multBin].push_front(std::move(currentEvent));
-    if (eventBuffer[multBin].size() > static_cast<std::size_t>(cfgNoMixedEvents.value))
+    if (eventBuffer[multBin].size() > static_cast<std::size_t>(cfgNoMixedEvents.value)) {
       eventBuffer[multBin].pop_back();
+    }
   }
 
-  PROCESS_SWITCH(PhiStrangenessCorrelation, processMCGenClosure, "Process function for MC Gen Closure Test in SE and ME", false);
+  PROCESS_SWITCH(PhiStrangeCorrelation, processMCGenClosure, "Process function for MC Gen Closure Test in SE and ME", false);
 };
 
 WorkflowSpec defineDataProcessing(ConfigContext const& cfgc)
 {
-  return WorkflowSpec{adaptAnalysisTask<PhiStrangenessCorrelation>(cfgc)};
+  return WorkflowSpec{adaptAnalysisTask<PhiStrangeCorrelation>(cfgc)};
 }
