@@ -1560,6 +1560,8 @@ void VarManager::SetDefaultVarNames()
   fgVariableUnits[kDileptonHadronKstar] = "GeV/c^{2}";
   fgVariableNames[kJpsiPMcKstar] = "Dilepton-hadron MC k^{*}";
   fgVariableUnits[kJpsiPMcKstar] = "GeV/c^{2}";
+  fgVariableNames[kJpsiMCMass] = "Jpsi Mass MC";
+  fgVariableUnits[kJpsiMCMass] = "GeV/c^{2}";
   fgVariableNames[kJpsiPMcWt] = "Dilepton-hadron weight";
   fgVariableUnits[kJpsiPMcWt] = "";
   fgVariableNames[kDeltaEta] = "#Delta#eta";
@@ -2600,6 +2602,7 @@ void VarManager::SetDefaultVarNames()
   fgVarNamesMap["kPairPhiv"] = kPairPhiv;
   fgVarNamesMap["kDileptonHadronKstar"] = kDileptonHadronKstar;
   fgVarNamesMap["kJpsiPMcKstar"] = kJpsiPMcKstar;
+  fgVarNamesMap["kJpsiMCMass"] = kJpsiMCMass;
   fgVarNamesMap["kJpsiPMcWt"] = kJpsiPMcWt;
   fgVarNamesMap["kDeltaEta"] = kDeltaEta;
   fgVarNamesMap["kDeltaPhi"] = kDeltaPhi;

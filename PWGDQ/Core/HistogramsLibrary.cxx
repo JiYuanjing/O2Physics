@@ -2150,6 +2150,7 @@ void o2::aod::dqhistograms::DefineHistograms(HistogramManager* hm, const char* h
       if (subGroupStr.Contains("mixedevent-femto")) {
         hm->AddHistogram(histClass, "DileptonHadronKstar", "", false, 600, 0.0, 3.0, VarManager::kDileptonHadronKstar);
         hm->AddHistogram(histClass, "DileptonHadronKstarDileptonMass", "", false, 600, 0.0, 3.0, VarManager::kDileptonHadronKstar, 200, 1.5,5.0, VarManager::kPairMassDau);
+        hm->AddHistogram(histClass, "DileptonHadronKstarDileptonMassMC", "", false, 600, 0.0, 3.0, VarManager::kJpsiPMcKstar, 200, 1.5,5.0, VarManager::kJpsiMCMass);
         hm->AddHistogram(histClass, "DileptonHadronKstarDileptonMassDileptonP", "", false, 600, 0.0, 3.0, VarManager::kDileptonHadronKstar, 10, 2.8,3.2, VarManager::kPairMassDau, 100, 0,5,VarManager::kDileptonP);
         hm->AddHistogram(histClass, "DileptonHadronKstarDileptonMassProtonP", "", false, 600, 0.0, 3.0, VarManager::kDileptonHadronKstar, 10, 2.8,3.2, VarManager::kPairMassDau, 100, 0,5,VarManager::kP);
         hm->AddHistogram(histClass, "Mass_Dilepton", "", false, 125, 0.0, 5.0, VarManager::kPairMassDau);
@@ -2266,7 +2267,8 @@ void o2::aod::dqhistograms::DefineHistograms(HistogramManager* hm, const char* h
       // if (subGroupStr.Contains("Wt")) {
         // add the weight for MC study 
         hm->AddHistogram(histClass, "DileptonHadronKstarDileptonMassWt", "", false, 600, 0.0, 3.0, VarManager::kDileptonHadronKstar, 200, 1.5, 4.5, VarManager::kPairMassDau, 0., 0., 0., VarManager::kNothing, "p-J/#{psi} k^{*} (GeV/c)","M(e^{+}e^{-}) (GeV/c^{2})", "", VarManager::kNothing,VarManager::kJpsiPMcWt);
-        hm->AddHistogram(histClass, "Kstar_MCKstar", "", false, 600, 0.0, 3.0, VarManager::kDileptonHadronKstar, 600, 0.0, 3.0, VarManager::kJpsiPMcKstar);
+      hm->AddHistogram(histClass, "DileptonHadronKstarDileptonMassMC", "", false, 600, 0.0, 3.0, VarManager::kJpsiPMcKstar, 200, 1.5,5.0, VarManager::kJpsiMCMass);
+      hm->AddHistogram(histClass, "Kstar_MCKstar", "", false, 600, 0.0, 3.0, VarManager::kDileptonHadronKstar, 600, 0.0, 3.0, VarManager::kJpsiPMcKstar);
       // }
     }
     if (subGroupStr.Contains("dilepton-hadron-femto")) {

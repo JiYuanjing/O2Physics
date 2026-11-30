@@ -1119,7 +1119,8 @@ AnalysisCompositeCut* o2::aod::dqcuts::GetCompositeCut(const char* cutName)
   }
 
   if (!nameStr.compare("protonPIDPV10")) {
-    cut->AddCut(GetAnalysisCut("protonPID_TPCnTOF7"));
+    // cut->AddCut(GetAnalysisCut("protonPID_TPCnTOF7"));
+    cut->AddCut(GetAnalysisCut("protonPID_TPCnTOF3"));
     cut->AddCut(GetAnalysisCut("protonPVcut2"));
     return cut;
   }

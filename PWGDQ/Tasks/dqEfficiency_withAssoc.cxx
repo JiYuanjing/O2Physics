@@ -4888,21 +4888,7 @@ struct AnalysisDileptonTrack {
               // add Jpsi Gen infomation
               VarManager::FillDileptonHadronFemtoMC( MotherMc, lepton1MC, lepton2MC, trackMC, fValuesHadron);   
             }
-            // looking for non-prompt mother
-            // if (mcDecision > 0) {
-            //   while (true) {
-            //     if (currentMCParticle.has_mothers()) {
-            //       currentMCParticle = currentMCParticle.template mothers_first_as<ReducedMCTracks>();
-            //       if (std::abs(currentMCParticle.pdgCode()) > 500 && std::abs(currentMCParticle.pdgCode()) < 549) { // nb! hardcoded pdgcodes
-            //         // VarManager::FillTrackMC(mcTracks, currentMCParticle, fValuesHadron);
-            //         // break;
-            //       }
-            //     } else {
-            //       break;
-            //     }
-            //   }
-              // fill mc truth vertexing (for the associated track as this will have a displaced vertex, while the B hadron is produced in the PV)
-              // VarManager::FillTrackCollisionMC<VarManager::kBtoJpsiEEK, TEventFillMap>(trackMC, currentMCParticle, event.reducedMCevent(), fValuesHadron);
+
           }
           
         }
@@ -5080,6 +5066,16 @@ struct AnalysisDileptonTrack {
           // compute dilepton - track quantities
           double hadronmass = 0.938;
           VarManager::FillDileptonHadronFemto(dilepton, track, VarManager::fgValues, hadronmass);
+          if (mcDecision>0 && lepton1MC.has_mothers() && lepton2MC.has_mothers()) {
+
+            auto MotherMc = lepton1MC.template mothers_first_as<ReducedMCTracks>();
+            if (std::abs(MotherMc.pdgCode())==443)
+            {
+              // add Jpsi Gen infomation
+              VarManager::FillDileptonHadronFemtoMC( MotherMc, lepton1MC, lepton2MC, trackMC, fValuesHadron);   
+            }
+
+          }
              
           // loop over dilepton leg cuts and track cuts and fill histograms separately for each combination
           for (int icut = 0; icut < fNCuts; icut++) {

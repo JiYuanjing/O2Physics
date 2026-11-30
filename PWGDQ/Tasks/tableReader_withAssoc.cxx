@@ -1902,6 +1902,7 @@ struct AnalysisSameEventPairing {
           }
           if constexpr (trackHasCov && TTwoProngFitter) {
             dielectronsExtraList(t1.globalIndex(), t2.globalIndex(), VarManager::fgValues[VarManager::kVertexingTauzProjected], VarManager::fgValues[VarManager::kVertexingLzProjected], VarManager::fgValues[VarManager::kVertexingLxyProjected]);
+            // cout << "test"<< endl;
             if constexpr ((TTrackFillMap & VarManager::ObjTypes::ReducedTrackBarrelPID) > 0) {
               if (fConfigML.applyBDT) {
                 std::vector<float> dqInputFeatures = fDQMlResponse.getInputFeatures(t1, t2, VarManager::fgValues);
@@ -4294,6 +4295,7 @@ struct AnalysisDileptonTrack {
       // modified by Yuanjing
       if ((dilepton.sign()==0 && fConfigDileptonSign!=0) || (dilepton.sign()!=0 && fConfigDileptonSign==0)) 
         continue;
+      // cout <<"lxy:" <<dilepton.lxy()<< endl;
 
       VarManager::FillTrack<fgDileptonFillMap>(dilepton, fValuesDilepton);
 

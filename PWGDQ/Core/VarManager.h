@@ -963,6 +963,7 @@ class VarManager : public TObject
     kDileptonHadronKstar,
     kJpsiPMcWt,
     kJpsiPMcKstar,
+    kJpsiMCMass,
 
     // Dilepton-hadron femto variables
     // Yuanjing add 2024.12.22
@@ -6206,7 +6207,7 @@ void VarManager::FillDileptonHadronFemtoMC(TMC const& jpsiMc, TMC const& trackMc
     values = fgValues;
   }
 
-  if (fgUsedVars[kJpsiPMcWt] || fgUsedVars[kJpsiPMcKstar]) {
+  if (fgUsedVars[kJpsiPMcWt] || fgUsedVars[kJpsiPMcKstar] || fgUsedVars[kJpsiMCMass]) {
 
     double JpsiMass = o2::constants::physics::MassJPsi;
     ROOT::Math::PtEtaPhiMVector mcJpsi(jpsiMc.pt(), jpsiMc.eta(), jpsiMc.phi(), JpsiMass);
@@ -6229,6 +6230,7 @@ void VarManager::FillDileptonHadronFemtoMC(TMC const& jpsiMc, TMC const& trackMc
     double mcKstar = sqrt(mcQ1*mcQ1-mcv12_Qvect.M2())/2.0;
     // double mcKstar = VarManager::GetKStar(mcv1,mcv2);
     values[kJpsiPMcKstar] = mcKstar;
+    values[kJpsiMCMass] = mcv1.M();
 
     values[kJpsiPMcWt] = 1.0; // for data and default
     if (mcKstar<0.4) { 
