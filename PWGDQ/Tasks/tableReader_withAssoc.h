@@ -3087,7 +3087,7 @@ struct AnalysisSameEventPairing {
   // Yuanjing add for femto
   // barrel-barrel and muon-muon event mixing
   template <int TPairType, uint32_t TEventFillMap, typename TEvents, typename TAssocs, typename TTracks>
-  void runSameSideMixingFemto(TEvents& events, TAssocs const& assocs, TTracks const& tracks, Preslice<TAssocs>& preSlice)
+  void runSameSideMixingFemto(TEvents& events, TAssocs const& assocs, TTracks const& tracks, o2::framework::Preslice<TAssocs>& preSlice)
   {
     events.bindExternalIndices(&assocs);
     int mixingDepth = fConfigMixingDepth.value;
@@ -3642,8 +3642,8 @@ struct AnalysisSameEventPairing {
     runSameSideMixing<pairTypeEE, gkEventFillMap>(events, trackAssocs, tracks, trackAssocsPerCollision);
   }
 
-  void processMixingBarrelSkimmedFemto(soa::Filtered<MyEventsHashVtxCovSelected>& events,
-                                  soa::Join<aod::ReducedTracksAssoc, aod::BarrelTrackCuts, aod::Prefilter> const& trackAssocs, aod::ReducedTracks const& tracks)
+  void processMixingBarrelSkimmedFemto(o2::soa::Filtered<MyEventsHashSelected>& events,
+                                  o2::soa::Join<o2::aod::ReducedTracksAssoc, o2::aod::BarrelTrackCuts, o2::aod::Prefilter> const& trackAssocs, o2::aod::ReducedTracks const& tracks)
   {
     runSameSideMixingFemto<pairTypeEE, gkEventFillMap>(events, trackAssocs, tracks, trackAssocsPerCollision);
   }
@@ -4515,6 +4515,7 @@ struct AnalysisDileptonTrack {
   int fNCommonTrackCuts = 0;
   std::map<int, int> fCommonTrackCutMap;
   uint32_t fTrackCutBitMap = 0; // track cut bit mask to be used in the selection of tracks associated with dileptons
+  uint32_t fDileptonCutBitMap = 0; // track cut bit mask for the dilepton legs
   // vector for single-lepton and track cut names for easy access when calling FillHistogramList()
   std::vector<TString> fTrackCutNames;
   std::vector<TString> fLegCutNames;
@@ -4574,6 +4575,7 @@ struct AnalysisDileptonTrack {
 
     fCurrentRun = 0;
     fTrackCutBitMap = 0;
+    fDileptonCutBitMap = 0;
     fValuesDilepton = new float[VarManager::kNVars];
     fValuesHadron = new float[VarManager::kNVars];
     VarManager::SetDefaultVarNames();
@@ -5163,9 +5165,9 @@ struct AnalysisDileptonTrack {
     }
   }
 
-  void processJpsiHadronFemto(soa::Filtered<MyEventsVtxCovSelected> const& events,
-                            soa::Filtered<soa::Join<aod::ReducedTracksAssoc, aod::BarrelTrackCuts>> const& assocs,
-                            MyBarrelTracksWithCov const& tracks, soa::Filtered<MyDielectronCandidates> const& dileptons)
+  void processJpsiHadronFemto(o2::soa::Filtered<MyEventsVtxCovSelected> const& events,
+                            o2::soa::Filtered<o2::soa::Join<o2::aod::ReducedTracksAssoc, o2::aod::BarrelTrackCuts>> const& assocs,
+                            MyBarrelTracksWithCov const& tracks, o2::soa::Filtered<MyDielectronCandidates> const& dileptons)
   {
     // set up KF or DCAfitter
     if (events.size() == 0) {
@@ -5345,9 +5347,9 @@ struct AnalysisDileptonTrack {
   }
 
   // add by Yuanjing
-  void processJpsiProtonMEFemto(soa::Filtered<MyEventsHashSelected>& events,
-                               soa::Filtered<soa::Join<aod::ReducedTracksAssoc, aod::BarrelTrackCuts>> const& assocs,
-                               MyBarrelTracksWithCov const&, soa::Filtered<MyDielectronCandidates> const& dileptons)
+  void processJpsiProtonMEFemto(o2::soa::Filtered<MyEventsHashSelected>& events,
+                               o2::soa::Filtered<o2::soa::Join<o2::aod::ReducedTracksAssoc, o2::aod::BarrelTrackCuts>> const& assocs,
+                               MyBarrelTracksWithCov const&, o2::soa::Filtered<MyDielectronCandidates> const& dileptons)
   {
     if (events.size() == 0) {
       return;
@@ -5409,8 +5411,8 @@ struct AnalysisDileptonTrack {
   }
 
   // note that no cut on Lxy applied
-  void processJpsiMEProtonFemto(soa::Filtered<MyEventsHashVtxCovSelected>& events,
-                               soa::Filtered<soa::Join<aod::ReducedTracksAssoc, aod::BarrelTrackCuts>> const& assocs,
+  void processJpsiMEProtonFemto(o2::soa::Filtered<MyEventsHashSelected>& events,
+                               o2::soa::Filtered<o2::soa::Join<o2::aod::ReducedTracksAssoc, o2::aod::BarrelTrackCuts>> const& assocs,
                                MyBarrelTracksWithCov const&)
   {
     if (events.size() == 0) {
@@ -5540,8 +5542,8 @@ struct AnalysisDileptonTrack {
 
   }
 
-  void processJpsiMEProtonMEFemto(soa::Filtered<MyEventsHashVtxCovSelected>& events,
-                               soa::Filtered<soa::Join<aod::ReducedTracksAssoc, aod::BarrelTrackCuts>> const& assocs,
+  void processJpsiMEProtonMEFemto(o2::soa::Filtered<MyEventsHashSelected>& events,
+                               o2::soa::Filtered<o2::soa::Join<o2::aod::ReducedTracksAssoc, o2::aod::BarrelTrackCuts>> const& assocs,
                                MyBarrelTracksWithCov const&)
   {
     if (events.size() == 0) {
